@@ -45,7 +45,9 @@ fi
 
 mkdir -p "$(dirname "$OUT")" 2>/dev/null
 
-# Try the site host (documented Basic-auth path).
+# Try the site host (documented Basic-auth path). No second gateway URL — a prior version of this
+# comment claimed a tracker API gateway fallback that was never actually implemented below; keep
+# this accurate rather than re-adding an unverified second endpoint.
 for url in \
   "https://$HOST/rest/api/3/attachment/content/$ID" ; do
   code="$(curl -sS -L --fail-with-body -u "$EMAIL:$TOKEN" -H "Accept: */*" \

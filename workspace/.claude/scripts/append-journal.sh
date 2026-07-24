@@ -43,6 +43,10 @@ if [ -z "$TICKET" ] || [ -z "$TYPE" ] || [ -z "$TEXT" ]; then
   echo "usage: append-journal.sh <ticket> <DECISION|DEADEND|QUESTION|RESOLVED|NOTE> \"<text>\"" >&2
   exit 2
 fi
+# Same guard save-state.sh/set-flow.sh both apply before using the ticket id as a filename.
+case "$TICKET" in
+  */*|*\\*|*..*) echo "error: invalid ticket id '$TICKET' (no '/', '\\', or '..')" >&2; exit 2 ;;
+esac
 
 case "$TYPE" in
   DECISION|DEADEND|QUESTION|RESOLVED|NOTE) ;;

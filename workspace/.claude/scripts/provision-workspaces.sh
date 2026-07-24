@@ -81,6 +81,24 @@ link_dir() {
   fi
 }
 
+# sync_settings <ws> — idempotently bring the workspace settings.json up to the lifecycle standard
+# (additionalDirectories + the default-allow PreToolUse hooks) without clobbering a dev's own grants.
+# Runs for fresh AND existing workspaces so re-running /setup repairs workspaces made before these fixes.
+sync_settings() {
+  local ws="$1"
+  local std_scope
+  std_scope="$(cygpath -m "$STD" 2>/dev/null || printf '%s' "$STD")"
+  if ! command -v node >/dev/null 2>&1; then
+    echo "WARN|scope|node not found — settings not synced; skill support-file reads will prompt"
+    return 0
+  fi
+  if node "$SCRIPT_DIR/sync-workspace-settings.mjs" "$ws/.claude/settings.json" "$std_scope" >/dev/null 2>&1; then
+    printf '::   synced settings.json (read scope + default-allow hooks)\n' >&2
+  else
+    echo "WARN|scope|could not sync $ws/.claude/settings.json — skill reads may prompt"
+  fi
+}
+
 # import_path <std> <ws> — path for the @import in the workspace CLAUDE.md.
 # Relative (../<std-folder>/CLAUDE.md) when std and ws share a parent (the common case),
 # else the absolute path to <std>/CLAUDE.md.
@@ -104,9 +122,19 @@ for name in $NAMES; do
   WS="$ROOT/$name"
   printf ':: ===== Workspace %s (%d/%d) =====\n' "$name" "$idx" "$total" >&2
 
-  # 2a — never clobber live work
+  # 2a — never clobber live work. An existing workspace still gets its links + settings REPAIRED
+  # (idempotent, never overwrites dev work or re-clones) so re-running /setup fixes workspaces made
+  # before later fixes (read scope + default-allow hooks). Only the clone/sync + CLAUDE.md are skipped.
   if [ -d "$WS" ] && [ -n "$(ls -A "$WS" 2>/dev/null)" ]; then
-    printf '::   already has content — skipped, left untouched\n' >&2
+    printf '::   already has content — repairing links + settings only (not re-cloning) …\n' >&2
+    mkdir -p "$WS/.claude"
+    link_dir "$STD/workspace/.claude/skills"  "$WS/.claude/skills"  "skills"
+    link_dir "$STD/workspace/.claude/scripts" "$WS/.claude/scripts" "scripts"
+    if [ ! -e "$WS/.claude/settings.json" ]; then
+      cp "$STD/workspace/.claude/settings.template.json" "$WS/.claude/settings.json"
+    fi
+    sync_settings "$WS"
+    printf '%s' "$(cygpath -m "$STD" 2>/dev/null || printf '%s' "$STD")" > "$WS/.claude/standards-root"
     echo "WS|$name|skipped|already exists"
     continue
   fi
@@ -137,27 +165,19 @@ EOF
     cp "$STD/workspace/.claude/settings.template.json" "$WS/.claude/settings.json"
   fi
 
-  # 2d.1 — put the standards clone in the workspace's READ SCOPE.
-  # skills/ and scripts/ above are junctions (Windows) / symlinks (POSIX) whose REAL target is
-  # the standards clone, which lives OUTSIDE this workspace. Claude Code resolves the link to its
-  # real path and applies its directory-scope gate, so a `Read(**)` allow rule (scoped to the
-  # workspace) is NOT enough — every skill support-file read (source-acquisition.md, etc.) and the
-  # imported root CLAUDE.md would prompt mid-flow. additionalDirectories brings the clone in scope.
-  # Additive + idempotent: runs even when settings.json already exists, so re-running /setup repairs
-  # workspaces provisioned before this fix, and it never removes a developer's own entries.
-  STD_SCOPE="$(cygpath -m "$STD" 2>/dev/null || printf '%s' "$STD")"
-  if command -v node >/dev/null 2>&1; then
-    if node -e 'const fs=require("fs");const [f,d]=process.argv.slice(1);const j=JSON.parse(fs.readFileSync(f,"utf8"));j.permissions=j.permissions||{};const a=(j.permissions.additionalDirectories=j.permissions.additionalDirectories||[]);if(!a.includes(d)){a.push(d);fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n");}' "$WS/.claude/settings.json" "$STD_SCOPE"; then
-      printf '::   ensured standards clone is in read scope (additionalDirectories)\n' >&2
-    else
-      echo "WARN|scope|could not patch additionalDirectories in $WS/.claude/settings.json — skill reads may prompt"
-    fi
-  else
-    echo "WARN|scope|node not found — additionalDirectories not set; skill support-file reads will prompt"
-  fi
+  # 2d.1 — bring the workspace settings up to the lifecycle standard (read scope + default-allow hook).
+  # skills/ and scripts/ above are junctions (Windows) / symlinks (POSIX) whose REAL target is the
+  # standards clone, OUTSIDE this workspace. Claude Code resolves the link to its real path before its
+  # directory-scope gate, so the workspace-relative `Read(**)` rule cannot cover a skill support-file
+  # read — additionalDirectories puts the clone in scope and the PreToolUse hook auto-approves the read,
+  # so the flow stops only at gates. Idempotent + additive (never removes a dev's own entries).
+  sync_settings "$WS"
 
-  # 2e — record the standards-repo link so other skills can find the shared clone
-  printf '%s' "$STD" > "$WS/.claude/standards-root"
+  # 2e — record the standards-repo link so other skills (and the read hook) can find the shared clone.
+  # Normalized via cygpath -m (same idiom as sync_settings): a verbatim MSYS-form path (/c/source/…)
+  # breaks every Node consumer of this marker — path.resolve('/c/…') on win32 yields C:\c\…, so the
+  # hook's standards-clone containment silently never matches and skill reads prompt mid-flow.
+  printf '%s' "$(cygpath -m "$STD" 2>/dev/null || printf '%s' "$STD")" > "$WS/.claude/standards-root"
 
   # 2f — clone + sync all repos
   if $SKIP_SYNC; then

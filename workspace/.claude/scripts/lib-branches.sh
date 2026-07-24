@@ -12,7 +12,12 @@
 
 # Every top-level repo in the workspace (must match the table in the root CLAUDE.md).
 # Replace with your own repo set.
-ALL_REPOS="api web auth"
+# qa-automation is this stack's QA regression suite (e.g. Playwright+Cucumber) — used only by this
+# workflow, so it is a first-class repo here (synced like the rest so it stays current). The
+# lifecycle CONSUMES it (runs its scenarios); it does not write to it. It lives on a different
+# Git host path + default branch `main` (see repo_url in sync-repos.sh + the resolve_base case
+# below), and it is a Node repo built on first use by run-qa-scenario.sh (not git-built here).
+ALL_REPOS="api web auth qa-automation"
 
 # resolve_base <repo> <path> — echo the repo's base/default branch.
 #   Fixed-branch repos come from the table; versioned repos use the highest
@@ -28,6 +33,7 @@ resolve_base() {
     web)     echo "develop"; return ;;
     auth)    echo "develop"; return ;;
     shared)  echo "develop"; return ;;
+    qa-automation) echo "main"; return ;;
   esac
   # Versioned repo: find highest develop_X.XX on remote — works regardless of current branch
   local latest

@@ -6,8 +6,11 @@
 # does NOT install it (keeps setup fast). This copies the scaffold into $WORKSPACE_ROOT/e2e and installs
 # deps the first time a ticket needs an AUTO spec. Idempotent: a no-op once set up.
 #
-# It does NOT build .env — that needs valid cloud credentials + an environment user + the developer's
-# creds, so it is the human-finish step; the script prints exactly how.
+# For .env it first tries to COPY one from a SIBLING workspace of the same developer (same standards
+# clone) — the .env is a per-developer, reuse-every-ticket artifact, so a rebuild is wasteful when a
+# valid one already exists next door. Only if NO sibling has one does it fall back to the human-finish
+# step (build-env.mjs needs valid cloud credentials + an environment user + the developer's creds); it
+# prints how.
 #
 # Result (stdout, final line is exactly one of):
 #   E2E|ready             — harness present, deps installed, .env present → specs can run
@@ -79,10 +82,46 @@ if $installed; then
   ( cd "$E2E" && npx --yes playwright install chromium ) >&2 || progress "WARN: 'playwright install chromium' failed — UI specs need it; API/DB specs are unaffected."
 fi
 
-# 3 — .env is the human-finish step (needs valid cloud credentials + an environment user + creds)
+# 2c — if .env is missing, COPY it from a sibling workspace that already has one, BEFORE asking the
+# human to rebuild it. The e2e .env is a per-developer, per-machine artifact (env creds + tenant/
+# environment), built ONCE and reused for every ticket (see .env.example) — so the same developer's
+# other workspaces on this machine already hold a valid one. Trust anchor = the SAME standards clone:
+# only a sibling whose OWN .claude/standards-root points at the same $STD is considered (the same
+# marker the autoapprove hook trusts) — never an arbitrary directory. Pick the most-recently-modified
+# one (freshest creds — a password refreshed in one workspace should win). Safe degradation: no valid
+# sibling → fall through to the build-env.mjs human-finish step below. This is a local same-developer
+# file copy, not a gate.
+if [ ! -f "$E2E/.env" ]; then
+  norm_path() { tr -d '\r\n' | sed 's#\\#/#g'; }
+  STD_N="$(printf '%s' "$STD" | norm_path)"
+  PARENT="$(cd "$WORKSPACE_ROOT/.." && pwd)"
+  newest=""; newest_mt=0
+  for sib in "$PARENT"/*/; do
+    sib="${sib%/}"
+    [ "$sib" = "$WORKSPACE_ROOT" ] && continue
+    sibmarker="$sib/.claude/standards-root"
+    [ -f "$sibmarker" ] || continue
+    [ "$(norm_path < "$sibmarker")" = "$STD_N" ] || continue
+    cand="$sib/e2e/.env"
+    [ -f "$cand" ] || continue
+    mt="$(stat -c %Y "$cand" 2>/dev/null || stat -f %m "$cand" 2>/dev/null || echo 0)"
+    if [ "$mt" -gt "$newest_mt" ]; then newest_mt="$mt"; newest="$cand"; fi
+  done
+  if [ -n "$newest" ]; then
+    progress "no .env yet — copying e2e/.env from sibling workspace $(dirname "$(dirname "$newest")") (same developer, same standards clone) …"
+    if cp -f "$newest" "$E2E/.env"; then
+      progress "copied .env from a sibling workspace — reused this developer's existing creds (no rebuild needed). Confirm E2E_ENVIRONMENT/E2E_IMPERSONATE match THIS ticket's test_scope; rerun build-env.mjs if not."
+    else
+      progress "WARN: copy of $newest failed — falling back to build-env.mjs below."
+    fi
+  fi
+fi
+
+# 3 — .env is the human-finish step (needs valid cloud credentials + an environment user + creds) —
+# reached only if no sibling .env was found/copied above
 if [ ! -f "$E2E/.env" ]; then
   progress "e2e harness ready, but .env is not built yet — build it ONCE for this workspace (reused for every ticket):"
-  progress "  cd \"$E2E\"  &&  node build-env.mjs <environment> <user> [--with=<domain>]   # prompts your password (stored gitignored)"
+  progress "  cd \"$E2E\"  &&  node build-env.mjs <environment> <user> [--with=<domain>]   # prints LOGIN_NEEDED + scaffolds .login on first run (password stored gitignored)"
   progress "  (<environment> = the ticket's test_scope target environment; uses your existing cloud credentials — refresh them only if it errors)"
   echo "E2E|needsenv|run build-env.mjs in $E2E"
   exit 0
