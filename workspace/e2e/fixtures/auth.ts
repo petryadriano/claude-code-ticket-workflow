@@ -32,8 +32,10 @@ function required(name: string): string {
 
 // Required vars are lazy (getters) so `playwright test --list` works without a .env.
 export const env = {
-  apiUrl: process.env.E2E_API_URL ?? 'http://localhost:8080',
-  authUrl: process.env.E2E_AUTH_URL ?? 'http://localhost:8081',
+  // `||`, not `??`: a hand-copied .env.example leaves these as EMPTY strings, which `??`
+  // would accept as real values — `||` falls back on empty too.
+  apiUrl: process.env.E2E_API_URL || 'http://localhost:8080',
+  authUrl: process.env.E2E_AUTH_URL || 'http://localhost:8081',
   get environment() { return required('E2E_ENVIRONMENT'); },
   user: process.env.E2E_USER,
   password: process.env.E2E_PASSWORD,
@@ -134,8 +136,13 @@ export const test = base.extend<CoreFixtures>({
   },
   remoteApi: async ({}, use) => {
     const token = await acquireToken();
+    // remoteApi exists for DEPLOYED-remote (merged-code) checks. Falling back to the local API
+    // keeps `--list`/collection working, but a silent fallback would fake a "remote regression
+    // pass" that actually ran against local code — so the fallback is LOUD.
+    const remoteUrl = process.env.E2E_REMOTE_API_URL;
+    if (!remoteUrl) console.warn('remoteApi: E2E_REMOTE_API_URL is empty/unset — falling back to the LOCAL API; results do NOT reflect the deployed remote');
     const ctx = await request.newContext({
-      baseURL: process.env.E2E_REMOTE_API_URL ?? env.apiUrl,
+      baseURL: remoteUrl || env.apiUrl,
       ignoreHTTPSErrors: true,
       extraHTTPHeaders: { token },
     });
