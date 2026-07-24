@@ -10,7 +10,17 @@ allowed-tools:
   - Write
   - Glob
   - Grep
+  - Skill
   - WebFetch
+  - mcp__tracker__get_issue
+  - mcp__tracker__get_issue_remote_links
+  - mcp__tracker__search_issues
+  - mcp__tracker__get_wiki_page
+  - mcp__tracker__fetch
+  - mcp__git_host__get_merge_request
+  - mcp__git_host__get_merge_request_diffs
+  - mcp__git_host__get_merge_request_notes
+  - mcp__git_host__search
 ---
 
 > **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`).
@@ -100,7 +110,7 @@ Record: `title`, `author`, `source_branch`, `target_branch`, `state`, `user_note
 
 REST fallback:
 ```bash
-GIT_TOKEN=$(cat ~/.claude/git-token)
+GIT_TOKEN=$(tr -d '\r\n' < ~/.claude/git-token)
 MR_META=$(curl -sf "https://<git-host>/api/v4/projects/<PROJECT_ENCODED>/merge_requests/<MR_IID>" \
   -H "PRIVATE-TOKEN: $GIT_TOKEN")
 echo "$MR_META" | node -e "
@@ -131,7 +141,7 @@ One entry per file: `new_path`, `new_file`/`deleted_file` flags, `diff`. Files w
 
 REST fallback:
 ```bash
-GIT_TOKEN=$(cat ~/.claude/git-token)
+GIT_TOKEN=$(tr -d '\r\n' < ~/.claude/git-token)
 MR_DIFFS=$(curl -sf "https://<git-host>/api/v4/projects/<PROJECT_ENCODED>/merge_requests/<MR_IID>/diffs?per_page=50" \
   -H "PRIVATE-TOKEN: $GIT_TOKEN")
 echo "$MR_DIFFS" | node -e "
@@ -149,15 +159,15 @@ const chunks=[];process.stdin.on('data',c=>chunks.push(c));process.stdin.on('end
 
 Primary:
 ```
-<Git host MCP get_workitem_notes>
-  project_path: <PROJECT_PATH>
-  iid: <MR_IID>
+<Git host MCP get_merge_request_notes>
+  project_id: <PROJECT_PATH>
+  merge_request_iid: <MR_IID>
 ```
 Filter out `system` notes; record per comment: author, `type` (`DiffNote` = inline), `resolvable`, `resolved`, `position.new_path`/`new_line`, body. If the response lacks `resolvable`/`position`, fall back.
 
 REST fallback:
 ```bash
-GIT_TOKEN=$(cat ~/.claude/git-token)
+GIT_TOKEN=$(tr -d '\r\n' < ~/.claude/git-token)
 MR_NOTES=$(curl -sf "https://<git-host>/api/v4/projects/<PROJECT_ENCODED>/merge_requests/<MR_IID>/notes?per_page=100&sort=asc" \
   -H "PRIVATE-TOKEN: $GIT_TOKEN")
 echo "$MR_NOTES" | node -e "
@@ -180,7 +190,7 @@ const chunks=[];process.stdin.on('data',c=>chunks.push(c));process.stdin.on('end
 For any file showing `[diff empty — fetch separately]`, fetch raw content from the source branch. (No connector tool exists for raw file content, so REST is the primary here — a legitimate token use.) Batch in one loop:
 
 ```bash
-GIT_TOKEN=$(cat ~/.claude/git-token)
+GIT_TOKEN=$(tr -d '\r\n' < ~/.claude/git-token)
 for FILE_PATH in "path/to/File1.ext" "path/to/File2.ext"; do
   FILE_ENCODED=$(node -e "process.stdout.write(encodeURIComponent('$FILE_PATH'))")
   echo "=== $FILE_PATH ==="

@@ -12,13 +12,20 @@ allowed-tools:
   - Glob
   - Grep
   - Agent
+  - Skill
+  - mcp__git_host__search
+  - mcp__git_host__get_merge_request
+  - mcp__git_host__get_merge_request_diffs
+  - mcp__git_host__get_merge_request_notes
 ---
 
 > **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
 
 Address reviewer feedback on an open MR. Reads discussion threads from the Git host, implements required changes, verifies the build, and **squashes all changes into the original feature commit** (force push — the MR history stays clean with one commit).
 
-> **Coverage & gaps.** This reads MR metadata, **review notes/discussions**, and **conflicts** — any can fail (token absent, MR 404/403, notes-count mismatch, conflicts fetch failed). Attempt each; on failure tell the user EXACTLY what couldn't be read and the fix. If the fetched note count is below `user_notes_count`, warn and proceed with what was found — never address only a subset of the feedback silently.
+> **Coverage & gaps.** This reads MR metadata and **review notes/discussions** — either can fail (token absent, MR 404/403, notes-count mismatch). Conflict detection is local (`git merge-tree`, Step 1), not a Git-host fetch. Attempt each; on failure tell the user EXACTLY what couldn't be read and the fix. If the fetched note count is below `user_notes_count`, warn and proceed with what was found — never address only a subset of the feedback silently.
+>
+> **No automatic bridge from `/review`.** This skill reads Git-host notes directly — it never reads a ticket's `reviews[]` array (the state `/review` writes) and `/review` never posts a Git-host comment. If findings came from `/review` rather than a human reviewer, they must be posted as MR comments (or otherwise handed to this skill explicitly) before this skill will see them — there is no silent handoff between the two.
 
 ## Required disciplines (Superpowers substrate)
 
@@ -61,15 +68,7 @@ Domain-specific guardrails these do **not** cover, active throughout:
 
 **If `$ticket` is an MR URL** (matches `<git-host>/.*/merge_requests/\d+`):
 
-Extract the project path and MR IID, then call the Git host MCP `get_merge_request` to get `source_branch` and `target_branch`. Derive the ticket ID from the branch name (e.g. `feature/PROJ-123_...` → `PROJ-123`). Map the Git host project to a local repo name:
-
-| Git host project | Local repo |
-|---|---|
-| `org/shared` | `shared` |
-| `org/api` | `api` |
-| `org/web` | `web` |
-| `org/auth` | `auth` |
-| others | strip the `org/` prefix, match by name |
+Extract the project path and MR IID, then call the Git host MCP `get_merge_request` to get `source_branch` and `target_branch`. Derive the ticket ID from the branch name (e.g. `feature/PROJ-123_...` → `PROJ-123`). Map the Git host project to a local repo name via the same table resolve-conflicts Step 1 uses (`org/shared`→`shared`, `org/api`→`api`, `org/web`→`web`, `org/auth`→`auth`; others strip the `org/` prefix and match by name).
 
 Store the MR IID, project path, and `target_branch` — skip Step 2 (MR already known).
 
@@ -131,11 +130,13 @@ git -C "$WORKSPACE_ROOT/<repo>" remote get-url origin 2>/dev/null \
 Then search for the open MR by source branch:
 ```
 <Git host MCP search>
-  query: "source_branch:<branch> state:opened"
-  scope: merge_requests
+  search: "<branch>"
+  scope:  merge_requests
+  state:  opened
 ```
+(Optionally narrow with a group/project id if your Git host's search tool supports one.)
 
-If not found, ask the user for the MR URL and extract the `iid` from it.
+Post-filter results on `source_branch == <branch>` (source_branch is not a search filter). If not found, ask the user for the MR URL and extract the `iid` from it.
 
 ---
 
@@ -146,9 +147,9 @@ If not found, ask the user for the MR URL and extract the `iid` from it.
 ### 3a — Git host connector (primary)
 
 ```
-<Git host MCP get_workitem_notes>
-  project_path: <project_path>
-  iid: <mr_iid>
+<Git host MCP get_merge_request_notes>
+  project_id: <project_path>
+  merge_request_iid: <mr_iid>
 ```
 
 For each note record: `author.username`, `body`, `type` (`DiffNote` = inline), `position.new_path` + `position.new_line`, `resolvable`, `resolved`.
@@ -158,7 +159,7 @@ If the tool is unavailable, fails, or the response lacks the fields above (`reso
 ### 3b — Direct REST API (fallback — needs the PAT)
 
 ```bash
-GIT_TOKEN="${GIT_TOKEN:-$(cat "$HOME/.claude/git-token" 2>/dev/null)}"
+GIT_TOKEN="${GIT_TOKEN:-$(tr -d '\r\n' < "$HOME/.claude/git-token" 2>/dev/null)}"
 echo "${GIT_TOKEN:0:4}…"
 ```
 
@@ -167,7 +168,7 @@ If a token is found:
 PROJECT_ENCODED=$(echo "<project_path>" | sed 's|/|%2F|g')
 curl -sf "https://<git-host>/api/v4/projects/${PROJECT_ENCODED}/merge_requests/<mr_iid>/notes?per_page=100&sort=asc" \
   -H "PRIVATE-TOKEN: $GIT_TOKEN" \
-  > /tmp/mr_notes.json
+  > "$WORKSPACE_ROOT/mr_notes.json"     # not /tmp — git-bash /tmp is invisible to Windows node; delete after parsing
 ```
 
 Parse the JSON for the same fields as 3a.
@@ -316,6 +317,13 @@ cited grep behind "this is the only caller" / "there's no existing helper" / "th
 
 Branch on the commit strategy chosen in Step 5.
 
+> **Approval-void rule (same as push-ticket's lock):** the code changes you are about to push void any
+> recorded verification approval — read `<ticket>.json` and if `implementation.test_approved == true`
+> **or** `review_push.approved == true`, clear **both** to `false` (state helper) as part of this step,
+> so a later re-push cannot ride a stale approval. (push-ticket and complete-ticket's own evidence gate
+> both clear this same pair on any post-approval code change — clearing only `test_approved` here would
+> leave `review_push.approved` stale and out of sync with the convention this note claims to match.)
+
 ### ADDITIVE path ("additive") — new commit on top, plain push, no force
 
 🛑 FULL STOP — do not stage or commit until approved. Show the files changed in Step 6 and the proposed new commit message `PROJ-XXX <summary of the review changes>`; wait for confirmation. Then, per repo:
@@ -328,7 +336,10 @@ bash "$WORKSPACE_ROOT/.claude/scripts/prepare-mr.sh" --repo <repo> --branch <bra
 ```bash
 git -C "$WORKSPACE_ROOT/<repo>" push origin <branch>
 ```
-Then skip to **Step 14**.
+**Mandatory:** hand the diff over via push-ticket's **Menu A** after this push — present the menu and
+wait; the compare URL (`<repo-web-url>/-/compare/<target_branch>...<url-encoded-branch>`, PowerShell
+`Start-Process '<url>'`) opens only on the option-1 / bare-confirmation reply, **never auto-opened**;
+an inline choice (2/3) shows the DELTA. Then skip to **Step 14**.
 
 ### SQUASH path ("squash") — fold into the original commit, force-push (Steps 10–13 below)
 
@@ -437,7 +448,7 @@ If any `CHECK|FAIL` → fix before pushing.
 Committed. Ready to force-push to origin/<branch>.
 
   This rewrites the branch history (squash into original commit).
-  Use: git push --force-with-lease
+  Use: push-branch.sh (auto-retries with --force-with-lease on the rewritten tip)
 
 Reply "push" to continue.
 ```
@@ -448,12 +459,18 @@ Wait for explicit "push".
 
 ## Step 13 — Push
 
+The squash rewrote the tip. Push through `push-branch.sh` (no `--force` flag) — the script
+auto-retries with SAFE `--force-with-lease` on the rejected non-fast-forward, and the flag-free
+command keeps the push auto-approved (the **gate was the explicit "push" reply in Step 12**) instead
+of firing a context-free force-push prompt. (A raw `git push --force` would still prompt — that
+backstop stays for hand-rolled pushes.)
 ```bash
-git -C "$WORKSPACE_ROOT/<repo>" push --force-with-lease origin <branch>
+bash "$WORKSPACE_ROOT/.claude/scripts/push-branch.sh" --repo <repo> --branch <branch>
 ```
 
-On success: confirm.
-On failure (rejected): show the error. If remote has newer commits, fetch and redo the squash from Step 11.
+On success: confirm (read the `OK|…` line), then **re-open the compare URL in the browser**
+(`<repo-web-url>/-/compare/<target_branch>...<url-encoded-branch>`, PowerShell `Start-Process
+'<url>'`) — mandatory on every push, not only the first. On `ERROR|` (rejected): show the error. If remote has newer commits, fetch and redo the squash from Step 11.
 
 ---
 
@@ -469,7 +486,7 @@ git -C "$WORKSPACE_ROOT/<repo>" stash pop
 
 Verify the stash pop succeeds cleanly. If there is a conflict (the stashed file was also modified by the feature branch checkout), resolve by keeping the stash version for files that were only in the original-branch WIP, and keeping HEAD for all others.
 
-**Update state file** (if it exists): read it, append to the `reviews` array, then save the whole document — preserve all other fields, do not change `phase`.
+**Update state file** (if it exists): read it, append to the `reviews` array, then save the whole document — preserve all other fields, do not change `phase`. **Exception: if Step 10 cleared `implementation.test_approved`/`review_push.approved`, write them as `false` here too** — this is the step that actually persists to disk; if Step 10's clear only happened in reasoning and this save re-reads/rewrites the stale on-disk value under "preserve all other fields," the clear never lands and the exact stale-approval bug the rule exists to prevent comes right back.
 
 > **Persist via the helper — never the Write/Edit tool.** Write the full JSON to a temp file with
 > the Write tool at `$WORKSPACE_ROOT/<ticket>.state.json`, then run the plain command

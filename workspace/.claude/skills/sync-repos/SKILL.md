@@ -6,6 +6,7 @@ arguments:
     required: false
 allowed-tools:
   - Bash
+  - Skill
 ---
 
 > **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
@@ -37,11 +38,13 @@ bash "$WORKSPACE_ROOT/.claude/scripts/sync-repos.sh"
 
 Parse pipe-delimited output and render:
 
-**Sync results table** — repo rows, submodule rows as `↳ Name` immediately below their parent:
+**Sync results table** — repo rows, submodule rows as `↳ Name` immediately below their parent. A
+`CLONE|repo|message` line (the repo folder was missing and got freshly cloned) renders as its own
+row — Status `Cloned`, message in place of branch/commit — not silently folded into `OK`:
 
 | Repo | Status | Branch | Latest commit |
 
-**Summary:** `X OK | X warnings | X skipped | X errors` (repo rows only)
+**Summary:** `X OK | X cloned | X warnings | X skipped | X errors` (repo rows only)
 
 ### Conflict handling (CONFLICT lines)
 
