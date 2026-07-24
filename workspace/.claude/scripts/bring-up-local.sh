@@ -193,7 +193,7 @@ read_env(){ grep -E "^$1=" "$WORKSPACE_ROOT/e2e/.env" 2>/dev/null | head -1 | cu
 
 # 1) API feature-flag override — forces an async/background-processing feature OFF so the
 #    SYNCHRONOUS code path runs the changed logic in-process (no queued job to wait for).
-gate_featureflag(){ grep -q "LOCAL_FEATUREFLAG_OVERRIDE_GATE" "$FEATURE_SVC" 2>/dev/null; }
+gate_featureflag(){ grep -q "LOCAL_FEATUREFLAG_OVERRIDE" "$FEATURE_SVC" 2>/dev/null; }
 present_featureflag(){ grep -qE "$BYPASS_MARK" "$FEATURE_SVC" 2>/dev/null; }
 apply_featureflag(){
   present_featureflag && { log "feature-flag bypass already present"; return 0; }
@@ -208,7 +208,7 @@ revert_featureflag(){
 }
 
 # 2) SPA data-host override — the one rule that makes a UI run against a working-tree API.
-gate_spa_host(){ grep -q "LOCAL_API_HOST_GATE" "$UTILS_JS" 2>/dev/null; }
+gate_spa_host(){ grep -q "LOCAL_API_HOST" "$UTILS_JS" 2>/dev/null; }
 present_spa_host(){ grep -qE "https?://localhost" "$UTILS_JS" 2>/dev/null; }
 set_spa_host(){ # $1 = host to point the SPA at
   # ADAPT: your stack — surgically rewrite the SPA's data-host config (see start-stack's
@@ -218,7 +218,7 @@ set_spa_host(){ # $1 = host to point the SPA at
 revert_spa_host(){ present_spa_host && log "spa-host override reverted (ADAPT: wire the actual revert)" || log "UTILS_JS already clean"; }
 
 # 3) View-service SYNC generation — no background-job queue available locally.
-gate_view_sync(){ grep -q "LOCAL_VIEW_SYNC_GATE" "$VIEW_SVC_CONTROLLER" 2>/dev/null; }
+gate_view_sync(){ grep -q "LOCAL_VIEW_SYNC_OVERRIDE" "$VIEW_SVC_CONTROLLER" 2>/dev/null; }
 present_view_sync(){ grep -qE "$VIEWSYNC_MARK" "$VIEW_SVC_CONTROLLER" 2>/dev/null; }
 apply_view_sync(){
   present_view_sync && { log "view-sync bypass already applied"; return 0; }
@@ -231,7 +231,7 @@ revert_view_sync(){
 }
 
 # 4) View-service CACHE-BYPASS — always recompute with the local fix instead of reusing a cached view.
-gate_view_nocache(){ grep -q "LOCAL_VIEW_NOCACHE_GATE" "$VIEW_CACHE_FILE" 2>/dev/null; }
+gate_view_nocache(){ grep -q "LOCAL_VIEW_NOCACHE_OVERRIDE" "$VIEW_CACHE_FILE" 2>/dev/null; }
 present_view_nocache(){ grep -qE "$NOCACHE_MARK" "$VIEW_CACHE_FILE" 2>/dev/null; }
 apply_view_nocache(){
   present_view_nocache && { log "view-nocache bypass already applied"; return 0; }
