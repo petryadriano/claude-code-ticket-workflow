@@ -12,23 +12,38 @@ and resumes safely after a `/compact`.
 
 ## The lifecycle
 
-`/complete-ticket PROJ-123` is a small state machine. At **Step 0** it refreshes the shared skills
-(a fast-forward pull of the shared clone if you're behind — so every ticket runs the latest
-workflow), then reads `$WORKSPACE_ROOT/.claude/tickets/<ticket>.json`, looks at the `phase`, and
-invokes the right next skill. The path forks on the ticket's issue type:
+> **Operating model: one fresh session per work-cycle; `/complete-ticket` is the only entry point.**
+> Run it in a **new session** every time — first start, QA bounce, reviewer changes, added scope. Work
+> to the natural stop (a gate waiting on you, or pushed-and-waiting), then end the session; the next
+> feedback starts a new session with the same command. The on-disk state file + journal carry
+> everything across, so a fresh session is cheap — **fresh session ≠ fresh ticket**: a 99%-done ticket
+> re-enters proportionally (only the delta is re-done; every untouched AC and its verification is
+> reused).
+
+`/complete-ticket PROJ-123` is a **situation-aware dispatcher**. At **Step 0** it refreshes the shared
+skills (a fast-forward pull of the shared clone if you're behind — so every ticket runs the latest
+workflow), then — **before trusting any cached phase** — fetches current tracker reality and runs the
+**mechanical increment detector** (`detect-increment.mjs`): the state file is a cache of a past
+conclusion, and `shipped` is never terminal. New comments/attachments/scope after `saved_at` → the
+**increment path**: full-rigor incremental understanding (every new comment, every attachment —
+**video attachments via frame extraction** — linked-doc/epic deltas), then plan → implement → verify →
+push for **the delta only**, with every gate intact. No increment → it routes by `phase` as below.
 
 Every step is **gated** — each skill stops at its own hard gate before its result is saved (full list
-at the bottom of this doc), and `/complete-ticket` adds an explicit stop of its own before push: the
-**implementation review + evidence** gate. The issue type (Story/Defect/Task vs. Spike) only chooses
-*which* branch runs, not whether a gate fires.
+at the bottom of this doc), and `/complete-ticket` adds three explicit stops of its own: the **code
+review gate** (your review of the pushed diffs, before verification), the **evidence gate** (after
+verification, before the MR handover), and the **yes/no offer** before the terminal `improve-skills`
+pass. The issue type (Story/Defect/Task vs. Spike) only chooses *which* branch runs, not whether a
+gate fires.
 
 ```mermaid
 flowchart LR
     CT([📋 /complete-ticket]) --> U{understand}
     U -->|✋ confirm understanding| P[plan]
     P -->|✋ approve plan| I["implement + tests<br/>+ specs + guide"]
-    I --> V["verify<br/>(run specs → evidence)"]
-    V -->|✋ review evidence,<br/>then approved| PU[push]
+    I --> RP["review push<br/>(branches + diff URLs<br/>opened — no MR)"]
+    RP -->|✋ code review,<br/>align & amend| V["verify<br/>(final code → evidence)"]
+    V -->|✋ review evidence,<br/>then approved| PU["MR handover"]
     PU --> MR([🔀 MR ready<br/>to open])
     U -->|✋ Spike| SR["research<br/>+ proposal"]
     SR -->|✋ approve proposal| PUB([📝 proposal published])
@@ -48,9 +63,10 @@ Each step keeps its full domain behaviour; the **Delegates to** column names the
 |---|---|---|---|---|
 | `understood` | **understand-ticket** | Fetches the ticket; reads **all** ACs, comments, attachments, and the full epic; resolves dependencies (hard-stops on blockers); captures the test scope (environment · identity · data); saves a summary. | `brainstorming` (surface requirement/ambiguity before planning) · `verification-before-completion` (mark a source read only with the evidence) · `systematic-debugging` (root-cause a failed fetch) · `dispatching-parallel-agents` (fan out related-ticket reads) | You confirm the understanding. |
 | `planned` | **plan-ticket** | Syncs repos, explores the codebase guided by the ticket context, checks for reusable code, traces whether the change is even needed (if a layer already produces the result, it isn't planned), builds a file-by-file plan with an AC-coverage map. | `writing-plans` (plan construction) · `brainstorming` (design exploration) · `verification-before-completion` (every contract bound to real code) | You sign off AC coverage **AC-by-AC**, then approve the plan — before any code is written. |
-| `implemented` | **implement-ticket** | Applies every planned change **test-first**, runs a build check, validates every AC, self-reviews — then authors the **verification**: classifies each scenario **AUTO** (an end-to-end spec covering every AC + a negative case per filter/exclusion AC) or **MANUAL** (a guide item for what can't be automated), and builds a **coverage matrix**. | `test-driven-development` (RED-GREEN-REFACTOR, **test-first**) · `systematic-debugging` (build/test failures) · `verification-before-completion` (no "done" without evidence) | Auto-advances to verify. |
-| `implemented` (verified) | **verify-ticket** | Runs the AUTO specs against your running local stack, exercises destructive cases under per-scenario approval, checks the coverage matrix, and emits the **evidence pack** (report + replayable traces + per-AC verdicts). A PASS only counts when reverting the change turns the spec **red** (a negative control). | `verification-before-completion` (the honesty principle behind the evidence engine) · `systematic-debugging` (spec failures) | `/complete-ticket` shows AC/self-review results **+ the evidence pack + remaining manual items** — you reply **"evidence reviewed and approved"** before push. |
-| `shipped` | **push-ticket** | Confirms the verification approval, then branches, stages only the changed files, commits, pushes, and outputs the MR URL + a paste-ready description. | `verification-before-completion` (the approval gate / lock) · `systematic-debugging` (build/sync/rebase failures) | Nothing is committed or pushed without "evidence reviewed and approved". |
+| `implemented` | **implement-ticket** | Orchestrates: dispatches a **coder sub-agent per repo** (clean context, loads only `code-craft-brief.md` + that repo's change slice — code is written where craft is the loudest signal, never in the bloated main window) and a **fresh reviewer sub-agent** for the self-review; runs a build check + the repo's existing tests; validates every AC — then authors the **verification**. **Reuse-first (mandatory, recorded):** for every UI-behavior AC it first searches the **qa-automation** regression suite via `run-qa-scenario.sh --search` and sets a `qa_reuse` field — `@<Tag>` (run an existing scenario) or `none (searched "…")` (author a local spec) — the flow **consumes** qa-automation, never writes to it. Then classifies the rest **AUTO** (an end-to-end spec covering every AC + a negative case per filter/exclusion AC), **HUMAN-EVIDENCE** (one honest automation attempt, then a human-performed, screenshotted request — first-class evidence, never "blocked"), or **MANUAL** (a guide item for what truly can't be automated), and builds a **coverage matrix**. | `test-driven-development` (RED-GREEN-REFACTOR, **test-first**, inside the coder sub-agent) · `systematic-debugging` (build/test failures) · `verification-before-completion` (no "done" without evidence) | Auto-advances to the review push. |
+| `implemented` (+`review_push`) | **push-ticket (review)** | Before touching git: dispatches a **fresh-context review** (independent sub-agents, no memory of writing the code) per repo, auto-fixes what it finds (bounded, 2 rounds), and only then branches, stages the changed files, commits, pushes, and **opens the Git host's diff URLs — no MR is created.** Review feedback loops as fix → amend → force-push → re-review (re-running the fresh review each time too). | `verification-before-completion` (a review push carries only built + tested code) · `systematic-debugging` (sync/rebase failures) | **Code review gate:** you review the real diffs on the Git host (plus any carried-forward minor notes from the fresh review); only your **"code reviewed"** continues to verification. |
+| `implemented` (verified) | **verify-ticket** | Runs the AUTO specs against your running local stack **on the review-aligned final code** — including any `qa_reuse: @<Tag>` scenarios, executed against the local stack via `run-qa-scenario.sh` (reused qa-automation scenarios; bounces a UI AC back to implement-ticket if its `qa_reuse` field is missing) — exercises destructive cases under per-scenario approval, checks the coverage matrix, and emits the **evidence pack** (report + replayable traces + per-AC verdicts). A PASS only counts when reverting the change turns the spec **red** (a negative control). | `verification-before-completion` (the honesty principle behind the evidence engine) · `systematic-debugging` (spec failures) | **Evidence gate:** `/complete-ticket` shows the evidence pack + remaining manual items — you reply **"evidence reviewed and approved"**. |
+| `shipped` | **push-ticket (handover)** | Confirms the evidence approval, re-checks the branches are current with their targets (rebase + retest + force-push if behind), then outputs + **opens the MR-creation URLs** and a paste-ready description. You create the MRs. | `verification-before-completion` (the handover lock) · `systematic-debugging` (rebase failures) | No MR handover and no "shipped" without "evidence reviewed and approved". |
 | (after) | **improve-skills** | Reflects on the session and proposes improvements to the skills/scripts — and can open a gated MR to share them with the team. | `writing-skills` (governs every skill edit — an edit needs a failing baseline first) · `systematic-debugging` · `verification-before-completion` | "open MR" to share. |
 
 ### Spike lifecycle — Spike issue type
@@ -82,7 +98,7 @@ records exactly what it leans on in its own **"## Required disciplines (Superpow
 | **plan-ticket** | `writing-plans`, `brainstorming`, `verification-before-completion` | AC-by-AC gate, plan schema, the "is the change even needed?" trace. |
 | **implement-ticket** | `test-driven-development` (**test-first**), `systematic-debugging`, `verification-before-completion` | Security-by-default, the AUTO/MANUAL + coverage-matrix authoring. |
 | **verify-ticket** | `verification-before-completion`, `systematic-debugging` | Evidence pack/portal, negative control, destructive/DB-write approval. |
-| **push-ticket** | `verification-before-completion`, `systematic-debugging` | Approval gate/lock, branch + MR plumbing. |
+| **push-ticket (review · handover)** | `verification-before-completion`, `systematic-debugging` | The fresh-context pre-push review + auto-fix loop, the review-push/handover split, approval gate/lock, branch + MR plumbing. |
 | **review · address-review** | `requesting-`/`receiving-code-review`, `verification-before-completion`, `systematic-debugging` | MR-vs-AC mapping, conventions checklist, additive/squash re-push. |
 | **improve-skills** | `writing-skills`, `systematic-debugging`, `verification-before-completion` | Linkage/freshen checks, the share gate. |
 
@@ -139,7 +155,7 @@ Two steps bookend every ticket and keep the whole team's workflow improving:
 | Skill | Usage | What it does | Delegates to (substrate) |
 |---|---|---|---|
 | **sync-repos** | `/sync-repos [api web …]` | Clones any missing repo, then syncs all to their default branch. Dirty changes are auto-stashed and restored. Reports a per-repo status table. | Light: `verification-before-completion` (never "all synced" without the script's own output) · `systematic-debugging`. |
-| **start-stack** | `/start-stack [PROJ-123]` | The **stack bring-up layer** — runs the app locally so verification has something real to run against, and **points the UI at your local build** (a change verified against a deployed backend proves nothing), then reports readiness + URLs. `verify-ticket` invokes it before running specs. | `systematic-debugging` (root-cause a service that won't come up) · `verification-before-completion` (no "ready" without a green probe). |
+| **start-stack** | `/start-stack [PROJ-123]` | The **stack bring-up layer** (script: `bring-up-local.sh`). Brings up the right topology for the change under test via **four scenarios** — `backend` (local API, UI → local API), `frontend` (UI only → deployed QA-comparison API), `view` (local view-service + host), `admin` (server-rendered host) — over **Docker _or_ local processes** (dev-server default), then reports readiness + local/QA-comparison URLs. Lifecycle controls: `--status` / `--restart <svc>` / `--doctor` / `--down [--clean]` / `--revert <id>` / `--guard`. An **idle watchdog auto-stops** services (default 60 min, `--ttl` to tune/disable), and local debug bypasses are **kept across tickets** (guarded so none rides into an MR). `verify-ticket` invokes it before running specs. | `systematic-debugging` (root-cause a service that won't come up) · `verification-before-completion` (no "ready" without a green probe). |
 | **new-branch** | `/new-branch …` | Creates the feature/bugfix branch across the affected repos, following the naming convention. | Light: `verification-before-completion` (report "branched" only from the script's own output). |
 | **review** | `/review <MR URL \| PROJ-123>` | Reviews MR(s) against the ticket's ACs: AC-coverage table, findings by severity, team-conventions checklist; writes a review entry to the ticket JSON. | `requesting-code-review` (review rigor) · `receiving-code-review` (reconcile prior reviewers) · `verification-before-completion` (every "covered"/"approve" backed by the diff hunk). |
 | **address-review** | `/address-review PROJ-123` | Reads MR review threads, implements the required changes, verifies the build, then commits per your chosen strategy — an **additive second commit** (plain push) or a **squash into the original commit** (force-push with lease). Gated three times: before touching code, before committing, and before the push. | `receiving-code-review` (challenge feedback, don't blindly comply) · `systematic-debugging` · `verification-before-completion`. |
@@ -249,6 +265,8 @@ The skills shell out to these rather than embedding long command sequences:
 | Script | Used by | Purpose |
 |---|---|---|
 | `sync-repos.sh` | sync-repos | Clone-if-missing, then sync each repo to its default branch; auto-stash/restore; emit a pipe-delimited status. |
+| `bring-up-local.sh` | start-stack | The local-stack engine (4 scenarios, `--restart`/`--down`/`--guard`/`--doctor`, idle watchdog). |
+| `run-qa-scenario.sh` | implement-ticket, verify-ticket | Provision + run a reused **qa-automation** scenario against the local stack (the reuse-first executor; consume-only). |
 | `update-standards.sh` | complete-ticket, review | At ticket start, fetch the shared clone and fast-forward if behind — distributes skill/script updates to every workspace. |
 | `create-branch.sh` | new-branch | Create the feature/bugfix branch across repos. |
 | `detect-wip.sh` | complete-ticket, understand-ticket, resolve-conflicts, address-review | Detect in-progress branches when state is missing. |
@@ -268,21 +286,26 @@ The skills shell out to these rather than embedding long command sequences:
 ## Gates & safety (consistent across the flow)
 
 The workflow gates at **every step**, not just at plan and push. In short: nothing is saved until you
-confirm the understanding, no code until you approve the plan, nothing committed or pushed until you
-review the evidence and say *"evidence reviewed and approved"* — and it never opens the MR or writes to
-the tracker for you. There are two kinds: **mandatory** gates fire on every happy-path run;
-**conditional** gates fire only when a specific situation arises.
+confirm the understanding, no code until you approve the plan, nothing verified until you've code-reviewed
+the pushed diffs and said *"code reviewed"*, and no MR handover until you review the evidence and say
+*"evidence reviewed and approved"* — and it never creates the MR or writes to the tracker for you. There
+are two kinds: **mandatory** gates fire on every happy-path run; **conditional** gates fire only when a
+specific situation arises. One sanctioned variation: the opt-in **fast pass** (assessed and offered per
+ticket, accepted by you, never automatic — see complete-ticket's `fast-pass.md`) merges the code-review
+and evidence gates into a single combined stop; every other gate below still fires.
 
 ### Mandatory gates (fire on every run)
 
 | Gate | Where | Rule |
 |---|---|---|
 | **Understand** | understand-ticket | Understanding is not saved to disk until you confirm it ("yes" / "looks good" / "correct"). A question or a correction does **not** count as confirmation. |
-| **Step routing** | complete-ticket | `understood → plan → implement → verify` auto-advance (each previous skill's own gate already authorized continuing). The orchestrator adds two explicit stops of its own: the **implementation review + evidence** gate before push, and the yes/no offer before the terminal `improve-skills`. |
+| **Step routing** | complete-ticket | `understood → plan → implement → review push` and `code-reviewed → verify` auto-advance (each previous gate already authorized continuing). The orchestrator adds three explicit stops of its own: the **code review** gate (your review of the pushed diffs; "code reviewed"), the **evidence** gate (the evidence pack + remaining manual items; "evidence reviewed and approved"), and the yes/no offer before the terminal `improve-skills`. |
 | **Plan** | plan-ticket | No code is written until you approve the plan — an **AC-by-AC coverage sign-off**, not a blanket "ok". Any `[partial]`/`[not covered]` AC blocks approval until it's covered or explicitly accepted as out of scope. |
-| **Verify & evidence** | verify-ticket → complete-ticket → push-ticket | `verify-ticket` runs the specs and emits the evidence pack; nothing is committed, branched, or pushed until you review it and reply "evidence reviewed and approved" at the implementation review gate. Destructive specs need **per-scenario approval** before they run; any post-approval fix voids the approval **and** the evidence — re-verify. This lock holds even on a resume after `/compact`. |
+| **Fresh-context review** | push-ticket (review) | Before ANY push or browser-open: an independent agent per repo (no memory of writing the code) reviews the diff; blockers/should-fix findings are auto-fixed and re-checked (bounded, 2 rounds) before the branch/commit/push ever runs. The diff you see on the Git host has already passed this — your review time is never spent on something about to be found wrong. |
+| **Code review** | push-ticket (review) → complete-ticket | The review push carries only built + tested + self-reviewed **and fresh-reviewed** code, opens the diff URLs on the Git host, and creates **no MR**. Verification does not run until you reply "code reviewed"; requested changes loop as fix → amend → force-push → re-review (fresh review re-runs too). |
+| **Verify & evidence** | verify-ticket → complete-ticket → push-ticket (handover) | `verify-ticket` runs the specs on the review-aligned final code and emits the evidence pack; no MR handover and no "shipped" until you reply "evidence reviewed and approved" at the evidence gate. Destructive specs need **per-scenario approval** before they run; the handover re-gates if no approval is recorded. Any post-approval fix voids the code-review approval **and** the evidence — delta re-review + re-verify. These locks hold even on a resume after `/compact`. |
 | **Green gates ≠ done** | complete-ticket | Passing checks don't authorize approval on their own: the review gate confirms the depth checks actually *ran*, and — when a known-good reference exists — **A/B's the produced code against it**. A passing gate over an unexamined diff is process theatre. |
-| **MR creation** | push-ticket | The skill only outputs the MR URL — **you** open the MR. It never calls the Git host's create-MR API. |
+| **MR creation** | push-ticket (handover) | The skill outputs + opens the MR-creation URLs — **you** create the MRs. It never calls the Git host's create-MR API. |
 | **Proposal** (spike) | spike-ticket A | The researched proposal is not saved until you approve it. |
 | **Tracker writes** (spike) | spike-ticket B | Publishing needs a separate yes **per item**; a generic "go ahead" approves only the item currently shown. Default is "you paste it". |
 | **Share skills** | improve-skills | Local skill/script edits are applied for you, but an MR to the shared repo opens only on an explicit "open MR". |
@@ -295,6 +318,9 @@ the tracker for you. There are two kinds: **mandatory** gates fire on every happ
 | Gate | Where | Fires when |
 |---|---|---|
 | **Existing state / WIP** | understand-ticket | Re-running on an already-started ticket, or detached WIP is detected — asks before overwriting or resuming. |
+| **Corrupt state file** | complete-ticket | `<ticket>.json` exists but fails to parse (an interrupted write) — never treated as "no ticket found"; stops and asks whether a branch/MR already exists before doing anything. |
+| **Unrecognized phase** | complete-ticket | `phase` doesn't match any known step (typo, hand-edited, a future value) — stops and asks what state the ticket is actually in, rather than guessing. |
+| **Missing ticket state** | start-stack | A `<ticket>` was given but its state file doesn't exist or has no `plan.repos` yet — stops and asks instead of silently falling back to ad-hoc bring-up. |
 | **Blocker** | understand-ticket | A dependency is not Done/Closed — hard stop until you decide. |
 | **Clarity** | understand-ticket | The ticket has 🔴 blockers or 🟡 assumptions — questions asked and answered before the understanding is saved. |
 | **Sync failure** | plan-ticket, spike-ticket | A planned repo fails to sync — asks whether to continue without it. |
@@ -306,4 +332,5 @@ the tracker for you. There are two kinds: **mandatory** gates fire on every happ
 | **Branch verb** | push-ticket | The branch verb is not in the approved list — stops to confirm a corrected name. |
 | **Sync conflict** | sync-repos | A stash restore conflicts — asks keep-conflicts vs. discard, per repo. |
 | **Dropped commit** | resolve-conflicts | A rebase silently dropped a commit — requires you to confirm each drop was intentional. |
+| **Baseline unavailable** | resolve-conflicts | The pre-rebase commit-count baseline can't be established (needed to detect a dropped commit) — stops and asks rather than substituting an arbitrary window. |
 | **Semantic conflict** | resolve-conflicts | A conflict can't be safely auto-resolved — escalates with both sides shown. |
