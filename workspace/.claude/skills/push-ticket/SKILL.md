@@ -58,6 +58,10 @@ re-derive it here. Load and follow each at the point marked below:
   sync (stash-pop conflict), a rebase, or a push fails (Steps 2–4). Read the complete error output
   first; an environmental failure (dirty tree, stale base, behind target) needs the precondition
   fixed, not a blind retry.
+- **REQUIRED: superpowers:requesting-code-review** — the generic rigor of a review: severity triage,
+  a concrete fix per finding, and nothing waved through as "too simple to flag." This is the
+  discipline behind Step 3a's fresh-context pre-push review (the generic lenses, the pipeline-mirror
+  dispatch, and the comment-hygiene lens).
 
 The product-specific machinery these do **not** cover stays inline and is **KEPT in full**: the
 COMMIT/PUSH lock and its three approval forms, the flow checkpoints (`set-flow.sh`) and journal
