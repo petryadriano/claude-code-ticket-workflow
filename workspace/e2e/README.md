@@ -9,7 +9,8 @@ of executing manual tests. See your team's automated-verification design doc for
 ```bash
 cd e2e
 npm install
-# (needs valid cloud credentials). Prompts your password; stores creds in the gitignored .env, reused every ticket:
+# (needs valid cloud credentials). Non-interactive: a first run scaffolds .login and exits 3
+# (LOGIN_NEEDED) — fill .login, re-run; creds land in the gitignored .env, reused every ticket:
 node build-env.mjs <environmentName> <your-user>                          # baseline + creds
 node build-env.mjs <environmentName> <your-user> --with=example-domain    # + example domain
 # then set E2E_IMPERSONATE per ticket, adjust E2E_API_URL port
