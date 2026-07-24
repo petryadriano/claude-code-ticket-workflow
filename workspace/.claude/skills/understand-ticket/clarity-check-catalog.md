@@ -22,6 +22,7 @@ categorise each issue found, and ask before proceeding.
 - Does every AC have a clear pass/fail condition?
 - **AC ownership:** flag any AC that restates a *dependency's* already-delivered/QA'd behavior (its transport, background machinery, another repo's feature). Propose trimming it to this ticket's integration slice — or removing it — at the understanding gate, not after implementation. Also flag vestigial "X is unaffected" regression ACs when the ticket's scope touches no code shared with X (they send QA to test a flow this ticket cannot reach).
 - Are there obvious scenarios the ACs don't cover (e.g., error paths, empty states, concurrent access)?
+- **Inherited conditionality:** if a new field/control's visibility or behavior is described as "depends on Field X's value", and X is itself conditionally visible (a feature flag, permission, or environment gate), do the ACs say what happens to the new field once X's own gate goes false while X's stored value remains set? If unstated, don't assume it inherits X's gate — flag as 🟡 and verify against **X's actual gating code**, not the ticket's paraphrase of it — a paraphrase can itself drop a condition (full story in plan-ticket's codebase-exploration.md).
 
 **Dependency alignment:**
 - Does the ticket reference interfaces, services, classes, or contracts that differ from what the dependency actually delivered?

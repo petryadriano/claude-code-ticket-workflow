@@ -31,6 +31,27 @@ DB-script checks, and the per-label expansions.
 - Check epic constraints that restrict the approach
 - Identify all hidden files likely to need updating beyond the obvious ones: DI / service registrations (your app's bootstrap/startup), feature-flag config, per-environment config files, API/OpenAPI definitions, route tables
 
+## When a new field/condition depends on another field's value — diff against THAT field's own gating code, not generic siblings
+
+If the ticket adds a new UI element or computed condition whose visibility/behavior depends on
+**another field's value** (e.g. "show only when Field X is set"), don't just diff against
+structurally similar-looking siblings — that isn't precise enough. Specifically grep for **X's
+own** visibility/enablement function and read every condition it checks (feature flags,
+permissions, environment). Anything that can hide X should usually also apply to fields that key
+off X's value; if the ticket's design omits that condition, that's a divergence to raise before
+planning, not an implementation detail to decide silently. Record the result as a
+**Dependent-condition verification** ledger line (required plan section, Step 7 — see SKILL.md) so
+it's visible at the AC sign-off gate, exactly like the consumed-contract ledger below.
+
+(Observed in practice: a ticket added a toggle gated on an existing field's value. The plan *did*
+diff the toggle's reset-on-save logic against structurally similar sibling toggles, correctly, and
+caught a divergence there. But it never diffed the toggle's **visibility** condition against the one
+field it actually depends on — which alone carries a feature-flag check the other siblings don't
+have. Diffing against the wrong siblings still shipped the gap; self-review even looked at the exact
+function afterward and still missed it, because it wasn't compared to the right reference. The
+lesson: identify the *specific* field the new condition depends on and diff against *that field's*
+code — "diff against siblings" in general is not precise enough to catch this.)
+
 ## Verify consumed contracts against the producer's real code — including in-flight branches
 
 For any contract this ticket binds to (endpoint, request/response DTO, message, enum), confirm the
@@ -61,6 +82,27 @@ would silently swallow a 4xx the ticket describes). If the consumer is itself an
 by the team, the contract is **negotiable**: agree it explicitly (best practice wins over draft code)
 and record the consumer-side follow-up in the plan rather than bending this ticket to a stale draft.
 
+**A backend model having a field is not proof the client can see it — and the DTO class having the
+field is not proof either.** When a client-side design depends on a specific field being present in
+an API response the browser/SPA parses, trace the FULL producer chain for that exact route: the
+controller action → its declared response type → any mapper/projection (a mapping profile, manual
+mapping) → any conditional serialization rule or custom converter that could strip the field for
+this route or caller. A DTO class carrying the field is not sufficient — a mapping profile can
+exclude it, or a converter can drop it, without the class itself changing. Also confirm the field's
+actual JSON **path and casing** in a captured real response or a passing test assertion — not just
+the backend property name — since an envelope wrapper, a naming policy, or a query/projection
+parameter can move or rename it. (Observed in practice: a model field existed on the backing entity;
+the specific endpoint's actual response omitted it — discovered only after implementing against the
+wrong assumption, from reading the model, not the full chain.)
+
+**The verification ledger entry must name the actual fields, not just a file path.** `verified @
+<path>` is not falsifiable — it looks identical whether the implementer traced the full chain above
+or just skimmed the file for a plausible name. The ledger entry for a client-visible contract must
+include the specific fields confirmed present (and how — captured response, passing test, or full
+mapping-chain read), e.g.: `verified @ api/Controllers/FooController — response fields:
+[Id, Name, IsEnabled] (traced the mapping profile, no conditional exclusion found)`.
+A bare path with no field list fails this format.
+
 ## For every ORM model the ticket reads from or writes to
 
 - Read the model class file — check for missing navigation properties (e.g. a parent entity with a child table but no `ICollection<Child>` nav property). If the nav property is missing and the ticket needs to traverse the relationship, add it — do not work around it with extra repository methods.
@@ -69,7 +111,7 @@ and record the consumer-side follow-up in the plan rather than bending this tick
 ## If `db_script_required` label OR any ORM model/property is added or changed
 
 - Read `database/CLAUDE.md`
-- Find the latest version folder to determine the next script version number
+- Choose the target version folder from the ticket's `fix_version` (e.g. `2.50 | GA` → `database/2.50/`), NOT "the latest folder" — a script in the wrong version folder is skipped by your migration runner for tenants past that version. ⚠ Some numbering schemes have folders that sort confusingly (e.g. `2.5` vs `2.50` are different folders): match the fix-version digits exactly. If the fix-version folder doesn't exist yet, create it; confirm the choice against `fix_version` in the state file.
 - Read 2–3 recent scripts to understand the idempotency pattern
 - Assess rollback safety: is this change additive (column with default, new table) or destructive (drop, rename, type change)? Flag destructive changes explicitly.
 - **DML-only scripts (DELETE/UPDATE, no DDL):** do NOT create a Rollback file. Note in the plan: "No automated rollback — deleted/updated rows cannot be restored; restore from a DB backup taken before the script ran." Rollback stubs add noise without value for data-only changes.
