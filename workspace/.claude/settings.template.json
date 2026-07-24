@@ -113,6 +113,7 @@
       "mcp__git_host__get_merge_request",
       "mcp__git_host__get_merge_request_diffs",
       "mcp__git_host__get_merge_request_conflicts",
+      "mcp__git_host__get_merge_request_notes",
       "mcp__git_host__get_workitem_notes",
       "mcp__tracker__get_issue",
       "mcp__tracker__get_issue_remote_links",
