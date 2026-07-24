@@ -4,17 +4,22 @@ arguments:
   - name: ticket
     description: Tracker ticket ID (e.g. PROJ-123) or full tracker URL
     required: true
+  - name: mode
+    description: "--increment to re-understand only material newer than the state's saved_at (dispatched by complete-ticket when its increment detector fires)"
+    required: false
 allowed-tools:
   - Bash
   - Read
   - Write
   - Glob
   - Grep
+  - Agent
+  - Skill
   - WebFetch
-  - mcp__tracker__getIssue
-  - mcp__tracker__getIssueRemoteIssueLinks
-  - mcp__tracker__searchIssues
-  - mcp__tracker__getWikiPage
+  - mcp__tracker__get_issue
+  - mcp__tracker__get_issue_remote_links
+  - mcp__tracker__search_issues
+  - mcp__tracker__get_wiki_page
   - mcp__tracker__fetch
 ---
 
@@ -26,20 +31,12 @@ Extract the ticket ID from `$ticket` (strip URL if needed).
 
 State file: `$WORKSPACE_ROOT/.claude/tickets/<ticket>.json`
 
-> **Persist this file via the helper — never the Write/Edit tool.** Write the **full** JSON
-> document to a temp file with the Write tool (a NON-dot path, e.g. `$WORKSPACE_ROOT/<ticket>.state.json`
-> — the Write tool does not descend into `.claude/`), then hand that path to the helper, which
-> validates the JSON, stamps `saved_at`, writes `<ticket>.json` atomically, and deletes the temp:
->
->     bash "$WORKSPACE_ROOT/.claude/scripts/save-state.sh" <ticket> "$WORKSPACE_ROOT/<ticket>.state.json"
->
-> This is a **plain `bash … args` command**, so the pre-approved `Bash(bash *)` grant auto-approves
-> it with no prompt. **Do not** feed the JSON via a heredoc (`<<'JSON'`), a `<` redirect, or `&&`
-> chaining — those make the command multi-line/compound, which Claude Code's allow-list cannot
-> statically approve, so it prompts every time. **Do not** use the Write/Edit tool directly on
-> `.claude/tickets/*.json` either (its dot-dir path prompts on Windows). To change one field, read
-> `<ticket>.json` (Read tool), build the full merged object, write it to the temp file, then call
-> the helper with that path.
+> **Persist this file via the helper — never the Write/Edit tool.** Write the full JSON to a temp
+> non-dot path (`$WORKSPACE_ROOT/<ticket>.state.json`, Write tool), then run the plain command
+> `bash "$WORKSPACE_ROOT/.claude/scripts/save-state.sh" <ticket> "$WORKSPACE_ROOT/<ticket>.state.json"` —
+> it validates, stamps `saved_at`, writes atomically, deletes the temp, and is auto-approved.
+> No heredocs / `<` redirects / `&&` chains, and never Write/Edit `.claude/tickets/*.json`
+> directly — both re-introduce the approval prompt (full rationale: complete-ticket conventions).
 
 ## Required disciplines (Superpowers substrate)
 
@@ -58,6 +55,21 @@ the spike lifecycle, the MANDATORY understanding gate, and the flow/journal/stat
 ---
 
 > **Journal in the moment.** The instant a real decision (with *why*), a dead-end, a clarifying answer, or a constraint the user states in passing occurs, append one line via `append-journal.sh`. Do it as it happens — not saved for later — because `/compact` can fire mid-step and only what's already on disk survives. A short ticket may produce zero entries; that's correct, not a miss. See the journal note in `complete-ticket`.
+
+---
+
+## Increment mode (`--increment` — dispatched by complete-ticket's detector)
+
+Prior state exists and new tracker material landed after `saved_at` (QA bounce, added scope, product
+decision). **Same acquisition rigor, scoped to the new material — never a skim:**
+
+1. Load the cached state as the baseline understanding (title, goal, ACs, deps, prior increments).
+2. Acquire **everything newer than `saved_at`, in full**: every new comment (author, date, complete text); **every new attachment** via Step 3d — images Read, **videos via the ffmpeg frame procedure**; any newly-linked/edited wiki page; the epic if it changed. Reading only the latest comment is a **defect**, not a shortcut.
+3. **Reconcile**: diff new material against the cached understanding → produce the **delta** — new/changed ACs, a QA-reported bug (with its repro evidence), or a scope change; note anything the new material *invalidates* in the baseline.
+4. **Null-delta exit:** if reconciliation finds nothing material (deploy-bot noise, an FYI comment, a thread that changes no AC and reports no bug) — say so, record an `increments[]` entry with `summary: "no material change — <what the noise was>"`, re-save **keeping the prior phase** (refreshing `saved_at` so the detector stops re-firing on the same material), and return "no material increment" to the dispatcher (→ its DONE path). Do **not** reset the phase and drag a finished ticket back through planning.
+5. Otherwise present the delta at the same understanding gate (Step 8) — baseline recap in 2–3 lines, then the delta in full. On confirmation, update the state: refreshed ACs, `phase: understood`, and an `increments[]` entry `{date, trigger, summary, delta_acs}` (+ `branch`/`commit`/`mrs` when recording already-merged prior work) — **preserving** the prior `plan`/`implementation`/`verification` blocks (the done-ledger; plan-ticket and implement-ticket scale to the delta and reuse everything untouched).
+
+Skip Steps 1–7 for material older than `saved_at` — it is already understood. Everything else (fetch procedures, gap rules, journal) applies unchanged to the new material.
 
 ---
 
@@ -104,7 +116,7 @@ Wait for the user's reply. If "restart" → continue. Otherwise → stop.
 bash "$WORKSPACE_ROOT/.claude/scripts/detect-wip.sh"
 ```
 
-If a `STATE|<ticket>|...` line is found, show it and ask: _"There is saved WIP for this ticket. Did you mean to run /complete-ticket to resume instead?"_ Wait for reply before continuing.
+If a `BRANCH|<repo>|<branch>|<ticket>` line is found for this ticket, show it and ask: _"There is saved WIP for this ticket. Did you mean to run /complete-ticket to resume instead?"_ Wait for reply before continuing.
 
 **Cross-workspace check (read-only — don't restart blind).** Tickets are worked one-per-workspace, but a *different* workspace may already hold WIP or finished work for this ticket. If there is no local `.claude/tickets/<ticket>.json`, scan sibling workspaces before starting from zero:
 ```bash
@@ -132,18 +144,14 @@ If found elsewhere, tell the user where, and **suggest they resume in that works
 
 The exact MCP calls, field rationale, custom-field `*all` discovery, comment-pagination handling, and
 the wiki (3b) / external-mockup (3c) / attachment (3d) retrieval procedures — plus the
-"parse tool-result JSON with `node`/PowerShell, never `jq`, and never write into `.claude/**`" rule —
-are all in **[tracker-fetch-procedures.md](tracker-fetch-procedures.md)**. Use the exact parameters there;
-do not deviate. Apply the acquisition principle (above) to every fetch.
+"parse tool-result JSON with `node -e`, never `jq`/PowerShell property chains, and never write into
+`.claude/**`" rule — are all in **[tracker-fetch-procedures.md](tracker-fetch-procedures.md)**. Use the
+exact parameters there; do not deviate. Apply the acquisition principle (above) to every fetch.
 
-**The non-negotiables to carry from that file:**
-- **Fire Call 1 (main ticket) + Call 2 (remote links) + Call 3 (epic, if `parent.key`) in one batch**, with the exact `fields` lists.
-- **ACs live in the AC custom field** (`customfield_ac`), not `description` — missing that field means missing every AC. See [[reference-tracker-calls]].
-- **Read every comment in full** (author, date, full text) and **every attachment** — decisions and AC refinements are often in the **last few comments**, not the description. Missing one causes wrong implementation.
-- **Comment pagination:** if `comment.total > comment.comments.length`, the list was truncated — re-fetch the later comments via the tracker's query language.
-- **Custom-field discovery:** do one `fields: ["*all"]` pass per ticket and surface any non-null `customfield_*` not already covered.
-- **Wiki pages are readable** — fetch and read each (Step 3b); a linked page is a gap only if the fetch actually failed.
-- **Attachments:** attempt the authenticated download (`fetch-attachment.sh` + token, with the one-time `setup-tracker-token.sh` guidance), then **Read the bytes**; ask the user to paste only when every method fails.
+**Don't skip, from that file:** batching Calls 1–3; the AC custom field (`customfield_ac`); full
+comment + attachment reads (decisions live in the last few comments, not the description); the
+comment-pagination check; the `*all` custom-field discovery pass; wiki fetch-and-read; download-before-ask
+on attachments. Detail and exact parameters for each are there — this is a pointer, not a substitute.
 
 ---
 
@@ -162,7 +170,7 @@ Extract and record **all** of the following. Write "none" for absent fields — 
 | Labels | `labels` array — every label |
 | Epic/Parent | `parent.key` + `parent.fields.summary` (or "none") |
 | Fix Version | `fixVersions` |
-| Linked issues | from `getIssueRemoteIssueLinks` — type, key, title, status. |
+| Linked issues | the `issuelinks` field of the main fetch (Call 1) — type, key, title, status. The remote-links call is a supplement only (it frequently returns `[]` — never the sole source). |
 | Wiki pages | Any `/wiki/` link on the ticket, epic, or in remote links — **fetched and read** in Step 3b. Record the page contract (required fields, validation/error codes, mappings). |
 | Comments | **Read every comment in full** — author, date, full text. Extract decisions, scope changes, AC refinements, constraints. Never skim. |
 | Attachments | **Download and read each** via Step 3d (`fetch-attachment.sh` with the API token → Read the file); for images describe every visible UI element, label, and value. Record `filename · type · author · date`. Only when the download fails (NOAUTH / HTTP) fall back to asking the user (Step 3d → Step 7b.2). |
@@ -222,6 +230,25 @@ Do not filter epic comments by "relevance" before reading them — you cannot kn
 > Dedupe the keys, then run the resolution below on each. For each, note **where it was discovered**
 > (link vs. description vs. epic) so a reviewer can see nothing was inferred silently.
 
+> **Sync repos before reading any code in this step.** understand-ticket runs before plan-ticket's
+> own repo sync, so local clones can be stale. A plain `git fetch` alone doesn't fix this either — it
+> only refreshes remote-tracking refs, not the working tree, so a later Read/Grep on disk can still
+> silently return stale content unless every single read is routed through
+> `git show origin/<branch>:<path>` instead of the Read tool. That per-file discipline is exactly
+> what's easy to forget mid-investigation. Instead, sync once, up front, before the dependency loop:
+> ```bash
+> bash "$WORKSPACE_ROOT/.claude/scripts/sync-repos.sh"
+> ```
+> This moves every repo's working tree to match its origin default branch (stash → checkout → pull →
+> restore stash), so every plain Read/Grep for the rest of this step — dependency code, root-cause
+> exploration for a Defect, anything — is automatically current, with nothing to remember per file.
+> **Show the sync-results table — always, not only on failure** (the `sync-repos` skill's format:
+> `| Repo | Status | Branch | Latest commit |` + the one-line summary). The user must SEE which
+> branch each repo landed on and that it pulled latest — silent success reads as "did it even sync?".
+> Report `ERROR`/`CONFLICT` lines the same way the `sync-repos` skill does; don't silently read from
+> a repo that failed to sync. `plan-ticket`'s own sync immediately afterward will be a fast no-op for
+> anything already current.
+
 For each linked issue (and each key discovered above):
 
 **If blocker status is not Done/Closed:**
@@ -240,7 +267,7 @@ Stop. Wait for user to decide.
 
 **If Done/Closed** — fetch with exact parameters:
 ```
-mcp__tracker__getIssue
+mcp__tracker__get_issue
   cloudId:               "<your-tracker-cloud-id>"
   issueIdOrKey:          "<dep-key>"
   responseContentFormat: "markdown"
@@ -257,15 +284,13 @@ Then:
 
 For each dependency, explicitly note: "Read N comments on <key>." If a dependency has no comments, note that too. Missing dependency context is a leading cause of wrong integration assumptions.
 
-> **Fetch before reasoning about current code or merge status — the clone is NOT synced yet.**
-> understand-ticket runs *before* plan-ticket's `sync-repos`, so the local repos may be stale.
-> Whenever understanding requires reading a repo's **current code** or judging **git/merge state**
-> — a defect/escalation on already-shipped code, a "see the related MR" investigation, or "is this
-> fix already merged?" — run `git -C "$WORKSPACE_ROOT/<repo>" fetch origin -q` **first**, then reason
-> against `origin/<branch>`. To decide whether work is merged, use `git -C <repo> log --grep
-> <TICKET> origin/<base>` or content (`git grep "<changed string>" origin/<base>`) — **never**
-> `git merge-base --is-ancestor <branch> <base>`, which false-negatives on squash/rebase merges
-> (the merge lands a new SHA, so the original branch tip is never an ancestor even when merged).
+> **Judging whether a *specific* branch was merged is a separate question from staleness.**
+> `sync-repos` puts you on each repo's default branch — it doesn't tell you whether some other
+> feature/in-flight branch merged into it. To check, use `git -C <repo> log --grep <TICKET>
+> origin/<base>` or content search (`git -C <repo> grep "<changed string>" origin/<base>`) —
+> **never** `git merge-base --is-ancestor <branch> <base>`, which false-negatives on squash/rebase
+> merges (the merge lands a new SHA, so the original branch tip is never an ancestor even when
+> merged).
 
 ### Step 6b — Verify consumed contracts against the producer's real code (not just the tracker)
 
@@ -339,12 +364,12 @@ Read whatever the user selects, fold it into the understanding, and record the c
 a silent omission. (Finding this set reuses the epic-children sweep from Step 6b step 1 — minimal-field
 query, parsed from the saved file with `node`.)
 
-> **When the user asks to read 2+ `[NOT analyzed]` tickets, fan them out — REQUIRED: superpowers:dispatching-parallel-agents.**
-> Each is an independent read (a different ticket's code/comments, no shared state), so dispatch one
-> focused agent per ticket in a single message — give each its key, its repo/branch, and "return what
-> was implemented, which files, and any contract this ticket consumes" — then fold the returned
-> summaries in. A single selected ticket you can read inline. Verify each agent's summary against the
-> real source before trusting it (the verification-before-completion rule applies to agent reports too).
+> **2+ selected tickets → dispatch per REQUIRED: superpowers:dispatching-parallel-agents** (see the
+> Required disciplines note above: one focused agent per ticket in a single message — key,
+> repo/branch, "return what was implemented, which files, and any contract this ticket consumes" —
+> then fold the summaries in). A single selected ticket you can read inline. Verify each agent's
+> summary against the real source before trusting it — the verification-before-completion rule
+> applies to agent reports too.
 
 ### Step 6d — Capture the test scope (environment · login identity · data)
 
@@ -366,7 +391,7 @@ brainstorming "no unexamined assumption" rule applied to test data.
 - **Test data** — note any concrete data the ticket/related tickets reference (a record, child record, account,
   record id) that a scenario should reproduce. If none is found, record that the data must be
   **discovered at test time by querying the chosen environment** (the specs discover at runtime — see
-  implement-ticket Step 8.6). When the data needed to prove an AC is unclear, raise it as a clarity
+  implement-ticket Step 6). When the data needed to prove an AC is unclear, raise it as a clarity
   question (Step 7) — **do not invent a record or value.**
 
 Record this as `test_scope` in the state file (Step 9).
@@ -400,15 +425,16 @@ significant assumptions), proceed directly to Step 8 without asking.
 
 ## Step 7b — Reading audit + unverified-content warning (mandatory before summary)
 
-Before showing the summary, do **two** things — first a positive accounting of what was read, then an explicit warning about anything that could not be read or verified. See [[warn-on-unverified]]. This is the instance of **REQUIRED: superpowers:verification-before-completion**: a source is "read/verified" only with evidence; gaps are surfaced, never hidden by silence.
+Before showing the summary, do **two** things — first a positive accounting of what was read, then an explicit warning about anything that could not be read or verified. This is the instance of **REQUIRED: superpowers:verification-before-completion**: a source is "read/verified" only with evidence; gaps are surfaced, never hidden by silence.
 
-Produce all three sub-sections following **[coverage-and-gaps.md](coverage-and-gaps.md)**:
+Produce all four sub-sections following **[coverage-and-gaps.md](coverage-and-gaps.md)**:
 
 - **7b.0 — Full source-coverage map** — one row per discrete source (tracker fields + ACs, the `*all` discovery, each comment count, **each** attachment, inline images, worklogs, **each** wiki page, **each** mockup, epic fields/comments/attachments, **each** dependency's desc + comments, and anything deliberately skipped), each marked **READ ✓ / PARTIAL ◐ / NOT READ ✗** with method and (if not read) the why + fallback. Close with the `Coverage: X READ ✓ · Y PARTIAL ◐ · Z NOT READ ✗.` tally.
 - **7b.1 — What was read** — the per-source reading audit (comments + attachments read per ticket/epic/dependency). If any source returned zero comments and you did **not** see an empty list in the response, re-fetch — the data may be truncated.
-- **7b.2 — What could NOT be verified** — the gap list, shown **even when empty** (state `All ticket content read and verified.` if so). The catalog covers the per-source gap rules: still-unread attachments (with exact failure + browse URL + fallback), missing ACs, comment pagination, unfetchable links, failed wiki fetches, unrenderable mockups, and expected-but-null custom fields.
+- **7b.2 — What could NOT be verified** — the gap list, shown **even when empty** (state `All ticket content read and verified.` if so), each item tagged **[HIGH]** or **[LOW]** criticality. The catalog covers the per-source gap rules: still-unread attachments (with exact failure + browse URL + fallback), missing ACs, comment pagination, unfetchable links, failed wiki fetches, unrenderable mockups, and expected-but-null custom fields.
+- **7b.3 — Procedural self-check** — a quick confirm-or-fix-now pass against the handful of rules earlier in this skill that are easiest to silently skip mid-investigation (sync-repos before reading code, mimeType-before-Read on attachments, contracts verified not assumed, the 6c warning shown).
 
-**Do not proceed to Step 8 until both 7b.1 and 7b.2 are shown to the user.**
+**Do not proceed to Step 8 until 7b.1, 7b.2, and 7b.3 are all shown to the user.**
 
 ---
 
@@ -448,6 +474,8 @@ Test scope:
   Test data:   <concrete records/ids named | "discover at test time by querying the environment">
 
 Proposed repos: <list — see criteria below>
+
+Confidence: <ONE honest phrase — solid to plan, or should you do something first? see gate note below>
 ```
 
 **Spike tickets** (use this format when `is_spike == true`):
@@ -473,6 +501,8 @@ Comments on the spike: <usually just an effort placeholder; flag anything more>
 Deliverable:
   A researched proposal posted to this ticket + draft child stories under the epic.
   No code, no MR.
+
+Confidence: <ONE honest phrase — solid to research, or should you do something first? see gate note below>
 ```
 
 **How to determine proposed repos:** reason from the ACs, labels, and dependencies:
@@ -486,23 +516,31 @@ Deliverable:
 
 ### 🛑 GATE — FULL STOP
 
+> **Confidence line (mandatory, honest — the LAST line of the summary above).** One phrase that tells the
+> user plainly whether we are solid to move: are you confident to proceed, is there anything important that
+> was skipped or could **not** be verified (pull it from the 7b audit), and should the user **do** anything
+> first (grant access, share a doc, decide an open 🟡)? Not a hedge and not a recap — a clear go / not-yet
+> so the user knows in one read whether to just approve or to act first.
+
 **DO NOT write the state file until the user gives explicit confirmation.**
 
 Ask: _"Does this match your understanding? Reply 'yes' (or 'looks good', 'confirmed', 'correct') to save and continue. If anything is wrong, tell me and I will fix it and ask again."_
 
-**What counts as confirmation:** "yes", "looks good", "confirmed", "correct", "go ahead", or any clear equivalent.
+**Counts as confirmation:** "yes" / "looks good" / "confirmed" / "correct" / "go ahead" / any clear equivalent.
+**Does NOT count:** a question ("did you get all the ACs?"), a correction ("AC 3 is wrong"), or silence.
+**On a question or correction:** answer it or fix the summary in-place (do NOT re-invoke `understand-ticket` as a new skill call), re-present the updated summary in full, and ask again — repeat until explicit confirmation. Only then proceed to Step 8b.
 
-**What does NOT count as confirmation:**
-- A question ("did you get all the ACs?", "what about X?")
-- A correction ("AC 3 is wrong")
-- Silence or no reply
+---
 
-**If the user raises a question or correction:**
-1. Answer it or fix the summary in-place — do NOT re-invoke `understand-ticket` as a new skill call
-2. Re-present the updated summary in full
-3. Ask for confirmation again
+## Step 8b — Fast-pass assessment (opt-in offer)
 
-Repeat until explicit confirmation is received. Only then proceed to Step 9.
+After the understanding (fresh ticket) or the reconciled delta (increment) is confirmed, assess whether
+the work is a **mechanical change** and, if so, **offer** the compressed fast pass — never assume it,
+never require a flag. Full behavior, the mechanical-change predicate, the offer/decline wording, and
+what each phase compresses are in **[../complete-ticket/fast-pass.md](../complete-ticket/fast-pass.md)** —
+follow it exactly. Record the outcome as `fast_pass` (Step 9) and journal the choice. When in doubt,
+treat the change as complex → `fast_pass: false` (full flow). This step never blocks: a complex change
+is stated in one line and continues on the normal path.
 
 ---
 
@@ -517,6 +555,7 @@ After confirmation, write `$WORKSPACE_ROOT/.claude/tickets/<ticket>.json`. Set `
   "issuetype": "<Story | Defect | Task | Spike | ...>",
   "is_spike": false,
   "research_question": null,
+  "fast_pass": false,
   "title": "<title>",
   "type": "<type>",
   "goal": "<goal>",
@@ -550,9 +589,8 @@ After confirmation, write `$WORKSPACE_ROOT/.claude/tickets/<ticket>.json`. Set `
 
 **For Spikes**, set `issuetype: "Spike"`, `is_spike: true`, `research_question: "<captured in Step 4>"`, `acs: []`. `proposed_repos` and `test_scope` may be omitted (a spike produces a researched proposal, not verified code) — `spike-ticket` will determine the final repo set during exploration.
 
-Writing the state file above **is** the title update — nothing to run. The `title-hook` reads
-`title` from `<ticket>.json`, so the session title becomes `<ticket> — <title>` on your next
-message (and on every `claude -r` resume), and stays locked there. See `title-hook.mjs`.
+Writing the state file above **is** the title update — nothing to run. `title-hook.mjs` reads it and
+sets the session title on your next message; no separate action needed.
 
 Then tell the user:
 

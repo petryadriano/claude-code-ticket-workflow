@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # prepare-mr.sh — validate a branch for MR readiness and output the creation URL
 #
-# Usage: prepare-mr.sh --repo <repo> [--branch <branch>]
+# Usage: prepare-mr.sh --repo <repo> [--branch <branch>] [--target <branch>]
 #
 # Output:
 #   CHECK|PASS|description
@@ -90,10 +90,12 @@ shared_staged=$(git -C "$path" diff --cached --name-only 2>/dev/null | grep -E "
 
 # ── 4. MR URL ────────────────────────────────────────────────────────────────
 # Derive the Git host + project path from the repo's own origin remote, so this works
-# against whatever Git host you use rather than a hard-coded one.
+# against whatever Git host you use rather than a hard-coded one. Handles every common origin
+# form: https://host/group/repo(.git), git@host:group/repo(.git) (scp), and ssh://git@host/group/repo(.git)
+# — a hand-cloned SSH remote previously produced a garbage URL| line.
 remote_url=$(git -C "$path" remote get-url origin 2>/dev/null)
-host=$(echo "$remote_url" | sed -E 's|^https?://||;s|^git@||;s|:.*$||;s|/.*$||')
-repo_path=$(echo "$remote_url" | sed -E 's|^https?://[^/]+/||;s|^git@[^:]+:||;s|\.git$||')
+host=$(echo "$remote_url" | sed -E 's#^(https?|ssh)://([^@/]+@)?##; s#^git@##; s#[:/].*$##')
+repo_path=$(echo "$remote_url" | sed -E 's#^(https?|ssh)://[^/]+/##; s#^git@[^:]+:##; s#\.git$##')
 encoded_branch=$(echo "$BRANCH" | sed 's|/|%2F|g')
 encoded_base=$(echo "$base" | sed 's|/|%2F|g')
 echo "URL|https://${host}/${repo_path}/-/merge_requests/new?merge_request%5Bsource_branch%5D=${encoded_branch}&merge_request%5Btarget_branch%5D=${encoded_base}"

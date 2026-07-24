@@ -65,6 +65,7 @@ git -C "$path" rev-parse --verify "origin/$TARGET" >/dev/null 2>&1 \
 
 # Snapshot protected files before checkout — restored unconditionally at exit
 protected_tmp=$(mktemp -d)
+[ -d "$protected_tmp" ] || { echo "ERROR|$REPO|failed to create temp dir for protected-file snapshot"; exit 1; }
 save_protected "$path" "$protected_tmp"
 
 # Checkout feature branch

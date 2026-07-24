@@ -1,39 +1,46 @@
 ---
-description: Step 4 of 5 — Verification approval gate, branch, commit, push, and MR links for a ticket. Reads state saved by /implement-ticket and /verify-ticket. Usage: /push-ticket PROJ-XXX
+description: Steps 3.2 + 4 of the lifecycle, two modes — `review` runs a fresh-context adversarial review and auto-fixes what it finds BEFORE pushing, then pushes branches and opens the Git host's diff URLs for the user's code review (BEFORE verification; no MR); `handover` (after "evidence reviewed and approved") re-checks branch currency and opens the MR-creation URLs. Usage: /push-ticket PROJ-XXX [review|handover]
 arguments:
   - name: ticket
     description: Tracker ticket ID (e.g. PROJ-123) or full tracker URL
     required: true
+  - name: mode
+    description: review (default when evidence approval is not recorded) or handover
+    required: false
 allowed-tools:
   - Bash
   - Read
   - Write
   - Glob
   - Grep
+  - Agent
+  - Skill
+  - mcp__git_host__search
+  - mcp__git_host__get_merge_request
 ---
 
 > **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
 
-Step 4 of 5 in the ticket lifecycle.
+Steps 3.2 (review push) and 4 (MR handover) of the ticket lifecycle.
 
 Extract the ticket ID from `$ticket` (strip URL if needed).
 
+**Mode** (second argument; standalone runs infer it): `implementation.test_approved == true` →
+`handover`, otherwise `review`.
+- **review** — branch, commit, push, and **open the Git host's compare/diff URLs** so the user code-reviews
+  on the real diff **before** verification runs (review churn is cheap here; it never invalidates
+  evidence). No MR is created, nothing is called shipped.
+- **handover** — after complete-ticket's evidence gate: confirm the approval, re-check branch currency
+  (amends/rebases force-push), then output + **open the MR-creation URLs** and mark shipped.
+
 State file: `$WORKSPACE_ROOT/.claude/tickets/<ticket>.json`
 
-> **Persist this file via the helper — never the Write/Edit tool.** Write the **full** JSON
-> document to a temp file with the Write tool (a NON-dot path, e.g. `$WORKSPACE_ROOT/<ticket>.state.json`
-> — the Write tool does not descend into `.claude/`), then hand that path to the helper, which
-> validates the JSON, stamps `saved_at`, writes `<ticket>.json` atomically, and deletes the temp:
->
->     bash "$WORKSPACE_ROOT/.claude/scripts/save-state.sh" <ticket> "$WORKSPACE_ROOT/<ticket>.state.json"
->
-> This is a **plain `bash … args` command**, so the pre-approved `Bash(bash *)` grant auto-approves
-> it with no prompt. **Do not** feed the JSON via a heredoc (`<<'JSON'`), a `<` redirect, or `&&`
-> chaining — those make the command multi-line/compound, which Claude Code's allow-list cannot
-> statically approve, so it prompts every time. **Do not** use the Write/Edit tool directly on
-> `.claude/tickets/*.json` either (its dot-dir path prompts on Windows). To change one field, read
-> `<ticket>.json` (Read tool), build the full merged object, write it to the temp file, then call
-> the helper with that path.
+> **Persist this file via the helper — never the Write/Edit tool.** Write the full JSON to a temp
+> non-dot path (`$WORKSPACE_ROOT/<ticket>.state.json`, Write tool), then run the plain command
+> `bash "$WORKSPACE_ROOT/.claude/scripts/save-state.sh" <ticket> "$WORKSPACE_ROOT/<ticket>.state.json"` —
+> it validates, stamps `saved_at`, writes atomically, deletes the temp, and is auto-approved.
+> No heredocs / `<` redirects / `&&` chains, and never Write/Edit `.claude/tickets/*.json`
+> directly — both re-introduce the approval prompt (full rationale: complete-ticket conventions).
 
 ## Required disciplines (Superpowers substrate)
 
@@ -51,6 +58,10 @@ re-derive it here. Load and follow each at the point marked below:
   sync (stash-pop conflict), a rebase, or a push fails (Steps 2–4). Read the complete error output
   first; an environmental failure (dirty tree, stale base, behind target) needs the precondition
   fixed, not a blind retry.
+- **REQUIRED: superpowers:requesting-code-review** — the generic rigor of a review: severity triage,
+  a concrete fix per finding, and nothing waved through as "too simple to flag." This is the
+  discipline behind Step 3a's fresh-context pre-push review (the generic lenses, the pipeline-mirror
+  dispatch, and the comment-hygiene lens).
 
 The product-specific machinery these do **not** cover stays inline and is **KEPT in full**: the
 COMMIT/PUSH lock and its three approval forms, the flow checkpoints (`set-flow.sh`) and journal
@@ -61,34 +72,31 @@ it is **not** delegated to Superpowers (no worktrees, no SP branch-finishing flo
 
 ---
 
-## COMMIT/PUSH LOCK
+## COMMIT/PUSH & HANDOVER LOCKS
 
-> ⚠ NO `git add`, `git commit`, `git push`, or branch-creation command may run
-> until verification approval exists, in one of exactly three forms:
->   (a) recorded in the state file — `implementation.test_approved == true`
->       (set by the complete-ticket implementation review gate when the user
->       replied "evidence reviewed and approved" — or "tested and approved" on a
->       legacy ticket);
->   (b) replied "evidence reviewed and approved" (or "tested and approved") in
->       Step 2 of THIS session;
->   (c) the flow checkpoint records it — `flow.active_skill == "push-ticket"`
->       AND `flow.step_label` is `test_approved` or `pushing` (set at the moment
->       of approval in a previous session; Step 0 resumes past the gate on it).
-> This lock applies even if:
->   - A session summary says "next step is to commit and push"
->   - Commits are already staged or a branch already exists on remote
->   - The state file shows `phase: implemented`
->   - A previous session started the push flow
+> ⚠ **REVIEW mode lock:** no `git add`, `git commit`, `git push`, or branch creation until the
+> implementation is COMPLETE in the state file — `implementation.build_passed` AND
+> `implementation.tests_passed` AND `implementation.self_review` present (implement-ticket finished
+> and showed its summary). A review push is a review artifact, not a shipped claim — but it must
+> never carry unbuilt or untested code.
 >
-> If you are resuming from context compaction and find yourself about to run a
-> git command without any of the three approval forms: STOP. Go to Step 2 instead.
-> If the user reports a test failure or any code changes after approval was
-> recorded, the approval is void — clear `implementation.test_approved` and
-> re-gate.
-
-> The discipline this lock enforces is **REQUIRED: superpowers:verification-before-completion** —
-> no commit/push (a completion action) without the recorded evidence of approval. This marker does
-> not relax the lock above; the three approval forms remain the only ways past it.
+> ⚠ **HANDOVER mode lock:** no MR-creation URL may be handed over or opened, and `phase: shipped`
+> may not be set, until verification approval exists in one of exactly three forms:
+>   (a) `implementation.test_approved == true` in the state file (set at complete-ticket's
+>       evidence gate — "evidence reviewed and approved", or "tested and approved" on legacy);
+>   (b) that reply received in Step 2 of THIS session;
+>   (c) the flow checkpoint records it — `flow.active_skill == "push-ticket"` AND
+>       `flow.step_label` is `test_approved` or `pushing`.
+> Both locks hold even if a session summary says "next step is push/handover", even after
+> compaction, even if branches already exist on remote. A code change after any approval voids
+> it — clear `implementation.test_approved` AND `review_push.approved`; complete-ticket re-gates
+> the delta (a quick re-review) and re-verifies.
+> (Both locks are the instance of **REQUIRED: superpowers:verification-before-completion**.)
+>
+> **These locks only protect an invocation of this skill.** Replicating the same branch/commit/
+> push commands by hand (because "it's just the same steps") skips every state write and gate
+> above — that is not a shortcut, it's operating off-flow. If you're about to type a `git commit`/
+> `push-branch.sh` call outside this skill's own steps, stop and re-invoke `/push-ticket` instead.
 
 ---
 
@@ -99,9 +107,12 @@ it is **not** delegated to Superpowers (no worktrees, no SP branch-finishing flo
 Read `$WORKSPACE_ROOT/.claude/tickets/<ticket>.json`. Check `state.flow`:
 
 - If `state.flow.active_skill == "push-ticket"`: first read `$WORKSPACE_ROOT/.claude/tickets/<ticket>.journal.md` if it exists (restores decisions, dead-ends, and any failures already found during manual testing — honor every `DEADEND`, surface unresolved `QUESTION`s). Then:
-  - `step_label == "awaiting_test_approval"` → re-present the test guide (Step 2). The guide was shown but approval not yet received.
-  - `step_label == "test_approved"` → print `"↩ Test approval already recorded. Resuming pre-push checks."` and jump to Step 3. **Do not re-present the guide.**
-  - `step_label == "pushing"` → print `"↩ Resuming push from Step 4."` and jump to Step 4.
+  - `step_label == "review_pushing"` → resume **review mode** at Step 3 (pre-push checks) — the review-mode lock conditions were already met.
+  - `step_label == "fresh_reviewing"` → resume at Step 3a. Read `review_push.fresh_review_progress` (per-repo `{ round, status }`, updated after every repo's dispatch/fix/re-check — never only at the end) — **never blindly restart round 1** for a repo whose recorded `status` is already `clean` or `user_accepted`; re-review only repos still `pending`/`mid_round`.
+  - `step_label == "review_pushed"` → (legacy marker — review mode now clears its own flow) the review push completed; **clear the flow marker (`set-flow.sh <ticket> --clear`)**, then return to `/complete-ticket` — the code review gate is its stop, not this skill's.
+  - `step_label == "awaiting_test_approval"` → re-present the handover gate (Step 2). Approval not yet received.
+  - `step_label == "test_approved"` → print `"↩ Approval already recorded. Resuming handover checks."` and jump to Step 3 (handover mode). **Do not re-present the gate.**
+  - `step_label == "pushing"` → print `"↩ Resuming from Step 4."` and jump to Step 4 (in the recorded mode).
 - If `state.flow.active_skill` is set to a **different** skill: stop — `"⚠ <ticket> shows <other-skill> was mid-execution (step: <step_label>). Run /<other-skill> <ticket> to complete it first."`
 - If `state.flow` is absent or null: continue to Step 1.
 
@@ -111,7 +122,7 @@ Read `$WORKSPACE_ROOT/.claude/tickets/<ticket>.json`. Check `state.flow`:
 
 Read `$WORKSPACE_ROOT/.claude/tickets/<ticket>.json`.
 
-If file does not exist → stop: _"No state found for <ticket>. Run /understand-ticket, /plan-ticket, and /implement-ticket first."_
+If file does not exist → **do not strand the push** (observed failure: a QA-bounce fix with no state was hand-rolled with the raw scripts, silently skipping the fresh-context review — the below-bar diff reached the human reviewer). Say: _"No state found for <ticket> — this looks like off-cycle work (QA bounce / hotfix). Route it through /complete-ticket so it gets a clean lifecycle entry (with no state it starts from understand-ticket; found WIP is context for that run, not a re-route)."_ **If the user insists on pushing now anyway: the Step 3a fresh-context review is NON-NEGOTIABLE — run it standalone on the working-tree diff (per repo, same verdict rules), auto-fix blockers, and only then branch/commit/push.** No push path — on-flow, off-flow, or hand-rolled — ever skips the fresh review.
 
 If `phase` is not `implemented` → stop: _"State is '<phase>' — expected 'implemented'. Run /implement-ticket <ticket> first."_
 
@@ -119,77 +130,66 @@ Load into context: `plan.branch`, `plan.branches` (per-repo override map, option
 
 **Branch resolution:** for each repo in `plan.repos`, use `plan.branches[repo]` if present, otherwise fall back to `plan.branch`.
 
-**Branch verb check:** extract the verb segment from `plan.branch` (e.g. `feature/PROJ-123_Add_Title` → `Add`). Confirm it is one of: `Implement|Add|Update|Refactor|Remove|Migrate|Enable|Disable|Expose|Extract|Rename|Move|Replace` (feature) or `Fix` (bugfix). (Authoritative list: `FEATURE_VERBS` in `prepare-mr.sh` — keep in sync.)
+**Branch verb check:** extract the verb segment from `plan.branch` (e.g. `feature/PROJ-123_Add_Title` → `Add`). Confirm it is one of: `Implement|Add|Update|Refactor|Remove|Migrate|Enable|Disable|Expose|Extract|Rename|Move|Replace` (feature) or `Fix` (bugfix). (Code-enforced by `FEATURE_VERBS` in `prepare-mr.sh` — the single authority; this and the other restated copies are self-correcting on drift, since a stale copy is caught and rejected by `prepare-mr.sh`'s own `CHECK|FAIL` at push time, not silently allowed through.)
 
-If the verb is NOT in the list → **stop immediately** before the test gate (Step 2):
+If the verb is NOT in the list → **stop immediately** before Step 2:
 _"⚠ `plan.branch` uses an unapproved verb: '<verb>'. Suggest: `feature/PROJ-XXX_<ApprovedVerb>_Title`. Please confirm the corrected branch name and I will update the state file before continuing."_
 
 Wait for user confirmation, update `plan.branch` and `plan.commit` in the state file, then proceed to Step 2.
+
+Also load `review_push` (if present): the review-push record — `{ branches: { <repo>: { branch, commit, target, compare_url } }, approved: bool, fresh_review: { rounds_run, blockers_found, blockers_fixed, notes_carried }, fresh_review_notes: [{ repo, finding }], fresh_review_progress: { <repo>: { round, status: "pending"|"mid_round"|"clean"|"user_accepted" } } }`. The `fresh_review*` fields are written fresh by Step 3a on every review-mode run (never accumulated across pushes) — a resume or re-push always recomputes them against the current diff, never trusts a stale prior result. `fresh_review_progress` is the ONE field updated incrementally, per repo, DURING the step (not just at the end) — it's what Step 0's resume check reads.
 
 > **Exception — UI submodule repos.** UI / shared-library submodules use the `PROJ-XXX-short-description` convention (no `feature/`/`bugfix/` prefix, no verb). **Skip this verb check** for those repos — see [`submodule-and-shared-repos.md`](submodule-and-shared-repos.md).
 
 ---
 
-> **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
+## Step 2 — Mode gate
 
-## Step 2 — Verification approval
+### Review mode
 
-**Approval already recorded?** If `implementation.test_approved == true` in the state file (set by the complete-ticket implementation review gate when the user replied "evidence reviewed and approved" — or "tested and approved" on a legacy ticket), do NOT re-present anything. Print:
-`"✓ Verification approved at the implementation review gate — proceeding to pre-push checks."`
-Then run `bash "$WORKSPACE_ROOT/.claude/scripts/set-flow.sh" <ticket> push-ticket 3 test_approved` and jump to Step 3. (Step 3's unexpected-changes check still guards against the working tree having drifted since approval; if the user mentions anything changed since they tested, void the approval — clear the flag via the state helper — and gate below instead.)
+Confirm the implementation is complete in the state: `implementation.build_passed` AND
+`implementation.tests_passed` AND `implementation.self_review` present. Missing → stop:
+_"Implementation isn't complete — run /implement-ticket <ticket> first."_ Nothing else gates a review
+push (that's the point — the user reviews the code BEFORE the expensive verification). Run
+`bash "$WORKSPACE_ROOT/.claude/scripts/set-flow.sh" <ticket> push-ticket 3 review_pushing` and go to Step 3,
+then Step 3a (fresh-context review) before Step 4 ever pushes or opens a browser URL.
 
-Otherwise:
+### Handover mode
 
-> **Flow checkpoint** (**before** presenting the guide): `bash "$WORKSPACE_ROOT/.claude/scripts/set-flow.sh" <ticket> push-ticket 2 awaiting_test_approval` — this ensures a context reset always re-presents the guide rather than skipping it.
+**Approval already recorded?** If `implementation.test_approved == true` (set at complete-ticket's
+evidence gate), print `"✓ Evidence approved — proceeding to handover checks."`, run
+`bash "$WORKSPACE_ROOT/.claude/scripts/set-flow.sh" <ticket> push-ticket 3 test_approved`, and jump to
+Step 3. (If the user mentions anything changed since approval, void it — clear the flag — and gate
+below instead.)
 
-### 🛑 GATE — FULL STOP. DO NOT RUN ANY GIT COMMANDS.
+Otherwise — **🛑 GATE, FULL STOP (safety net for direct `/push-ticket <ticket> handover` runs).** Flow
+checkpoint first: `set-flow.sh <ticket> push-ticket 2 awaiting_test_approval`. Then:
+- **(a) AUTO specs exist but no `verification` block** → verification hasn't run; route to
+  **`/verify-ticket <ticket>`** first, then the evidence gets reviewed and approved via complete-ticket's
+  evidence gate. Present the MANUAL scenarios (`test_guide.scenarios`, `mode == MANUAL`) so they're not missed.
+- **(b) Legacy ticket (no specs, no `verification`)** → present the persisted
+  `.claude/tickets/<ticket>.test-guide.md` in full and gate on **"tested and approved"**. No guide file
+  either → author one now per implement-ticket's [manual-guide-levels.md](../implement-ticket/manual-guide-levels.md) rules (persist via
+  `save-test-guide.sh`), note the implementation context is gone (weaker guide), and present it. The flow
+  stays `push-ticket 2 awaiting_test_approval` throughout.
 
-> This gate is the instance of **REQUIRED: superpowers:verification-before-completion** — push is a
-> completion claim, so it requires fresh, reviewed evidence (the approval reply) before any git command.
-> The discipline does not weaken the wording below; the explicit "evidence reviewed and approved" reply
-> is the required evidence.
+**Only "evidence reviewed and approved" / "tested and approved" (or clear equivalent) proceeds.** On
+approval: `set-flow.sh <ticket> push-ticket 3 test_approved`, then Step 3.
 
-**This gate is a safety net** — normally `complete-ticket` runs `verify-ticket` and records approval before push is reached, so this fires only when `/push-ticket` is run directly. Branch on what verification exists:
-
-**(a) AUTO specs exist (`$WORKSPACE_ROOT/e2e/tests/<ticket>/`) but no `verification` block** — verification hasn't run. Do not gate on a manual read of stale specs; tell the user to run **`/verify-ticket <ticket>`** first (it runs the specs + emits the evidence pack), then review the evidence + any MANUAL items and reply **"evidence reviewed and approved"**. Present the MANUAL scenarios (from `test_guide.scenarios`) here so they're not missed.
-
-**(b) Legacy ticket — no specs and no `verification`** — present the persisted manual guide as the fallback. Read `$WORKSPACE_ROOT/.claude/tickets/<ticket>.test-guide.md` (authored by implement-ticket Step 8) and present it, prefixed with:
-
-```
-Before I create branches and push, please work through the manual test guide:
-
-<full guide content>
-
-Reply "evidence reviewed and approved" (or "tested and approved") to continue.
-If anything fails, describe the issue and I will fix it.
-```
-
-**Fallback within (b) — no guide file either** (ticket implemented before guides existed, or the file was deleted): author it now using **implement-ticket Step 8 manual-guide authoring rules only** — ask the detail level (Basic / Standard / Full, with a recommendation), apply the every-level rules (concrete expected values; a separate negative-case item per filter/exclusion AC; for sweep/bulk-delete fixes, before/after diagnostic queries plus the mandatory "excluded values survive" data-loss guard), persist via `save-test-guide.sh`, then present as above. Do **NOT** run implement-ticket's flow checkpoints or step transitions — you are still in push-ticket Step 2 and the flow stays `push-ticket 2 awaiting_test_approval`. Say so if the implementation session's knowledge is gone (the guide will be weaker).
-
-**You must receive "evidence reviewed and approved" (or "tested and approved" / clear equivalent) before proceeding.**
-
-> **Flow checkpoint — immediately on receiving approval, before any git command:** `bash "$WORKSPACE_ROOT/.claude/scripts/set-flow.sh" <ticket> push-ticket 3 test_approved`. Run this first. Only then proceed to Step 3.
-
-- Any previous approval from /implement-ticket does NOT count here. (The only approval that bypasses this gate is the recorded `implementation.test_approved == true` from the complete-ticket review gate — and that path skips this message entirely, at the top of Step 2.)
-- Do not create branches, commit, or push under any circumstances until the user replies to this message.
-
-If the user reports a failure (root-cause it before touching code — **REQUIRED: superpowers:systematic-debugging**; the journalled `Root cause` below must be a real cause, not a guess):
-1. Journal the failure before fixing — a manual-test failure is a dead-end discovered late and is exactly what must survive a compaction during the fix:
-   ```bash
-   bash "$WORKSPACE_ROOT/.claude/scripts/append-journal.sh" <ticket> DEADEND "Manual test failed: <what the user saw>. Root cause: <cause>. Fix: <what changed>"
-   ```
-2. Fix the issue
-3. Re-run build check: `<build command> "$WORKSPACE_ROOT/<repo>/<solution-or-project>" 2>&1 | grep -E "error|^\s+[0-9]+ Error\(s\)" | head -30`
-4. Re-validate the affected ACs
-5. Update `implementation.ac_validation` in the state file (and clear `implementation.test_approved` if it was set — the approval is void after a fix)
-6. If the fix changed any expected result or step, update the persisted guide: read `.claude/tickets/<ticket>.test-guide.md`, write the full updated markdown to `$WORKSPACE_ROOT/<ticket>.test-guide.md` (Write tool), then `bash "$WORKSPACE_ROOT/.claude/scripts/save-test-guide.sh" <ticket> "$WORKSPACE_ROOT/<ticket>.test-guide.md"`
-7. Present the guide again
-
-Repeat until approved.
+**On a reported failure** (root-cause first — **REQUIRED: superpowers:systematic-debugging**): journal it
+(`append-journal.sh <ticket> DEADEND "Manual test failed: <seen>. Root cause: <cause>. Fix: <change>"`),
+fix, re-run the build check and affected tests, update `implementation.ac_validation`, clear
+`implementation.test_approved` and `review_push.approved` (a fix voids both), update the persisted guide
+if expected results changed — then back through the code-review delta + re-verify before re-gating here.
 
 ---
 
 ## Step 3 — Pre-push checks
+
+**Handover mode with a `review_push` record:** the branches were already created, committed, and pushed
+by the review push — skip this step's sync/branch work entirely and go straight to Step 4's
+current-with-target gate (3b) + MR links. Only a handover with **no** review push (legacy direct run)
+executes this step in full.
 
 **Repo-set reconciliation (run FIRST — the push set comes from what was actually touched, not from trust in the plan):**
 
@@ -202,7 +202,7 @@ Derive the touched-repo set from `implementation.files_changed` (first path segm
 Then run these checks for each repo in the reconciled set:
 
 **Submodule & shared repos.** If the reconciled set includes any UI SPA / nested submodule
-(`repo-ui`, `repo-ui-app`, `ui-core`, `common-ui`) or a consumer's shared submodule (`api/Shared`, …),
+(`repo-ui`, `repo-ui-app`, `ui-core`, `common-ui`) or a consumer's shared submodule (`api/shared`, …),
 read **[submodule-and-shared-repos.md](submodule-and-shared-repos.md)** — it holds the per-repo bases,
 the `PROJ-XXX-short-description` branch-naming exception (Step 1 verb check skipped), the producer→consumer
 ordering, the "freshen via `create-branch.sh --from <base>` not `sync-repos.sh`" rule, the shared-first
@@ -250,7 +250,87 @@ Do not proceed until the DB script has content.
 
 ---
 
-> **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
+## Step 3a — Fresh-context pre-push review (REVIEW mode only)
+
+> **Flow checkpoint:** `bash "$WORKSPACE_ROOT/.claude/scripts/set-flow.sh" <ticket> push-ticket 3 fresh_reviewing`
+
+**Why this exists, and why it runs HERE, before ANY push or browser open:** the human's code review
+must not be the FIRST independent look at the code. `implement-ticket`'s self-review is the same
+session that wrote it, so it reliably misses what it just wrote (the same reason `verify-ticket` runs
+fresh). Run this, fix what it finds, and only THEN push and open the URLs — never the reverse.
+**Handover** mode skips it: the human already code-reviewed, so re-running here would just re-litigate
+an approved diff.
+
+**Skip entirely if the reconciled push set has no AUTO-reviewable code change** (e.g. a pure
+`database/` DML-only ticket) — note why, skip to Step 4.
+
+**Before dispatching anything**, initialize `review_push.fresh_review_progress[<repo>] = { round: 1,
+status: "pending" }` for every repo (state helper) — without it written incrementally, a compaction
+mid-step leaves the Step 0 resume check nothing real to read.
+
+For each repo in the reconciled set, dispatch one fresh `Agent` (general-purpose, genuinely no shared
+context with this session — it must not know or infer that it wrote this code). Give each agent:
+- The ticket's ACs relevant to that repo (from state) and that repo's slice of `plan.ac_coverage`.
+- That repo's approved `plan.changes` (what was supposed to change, and why).
+- **The repo's own review pipeline — mirror the HARNESS when present, never just its rules.** If
+  a CI-hosted review pipeline directory exists for the repo (e.g. `<repo>/.gitlab/claude-review/` or
+  your Git host's equivalent), do NOT fold its prompts into this generic pass (observed in practice:
+  the merged pass was bounced at the review gate; the faithful mirror was the accepted evidence).
+  Read its runner script live to see how the real job runs, then reproduce it: **one ISOLATED
+  sub-agent per agent prompt file** (glob the prompts directory — never hardcode which exist), each
+  given the same inputs the runner template substitutes (the diff, any known-false-positives doc, the
+  repo CLAUDE.md when the template includes it, the ticket's tracker context) and the same tool
+  grants; when the agents return findings > 0, run the pipeline's confidence-scorer prompt over them
+  at the pipeline's own threshold before treating them as real. A literal run of the CI runner script
+  cannot run pre-MR (it needs CI MR variables and posts MR comments) — the mirror reproduces its
+  VERDICTS, not its plumbing. This runs IN ADDITION to the generic lenses above (ACs/plan/blast-radius/
+  comment-hygiene), and it is the only review the **stacked** shared-submodule MR gets, since its
+  pipeline job doesn't fire on a feature-branch target. Record
+  `review_push.fresh_review.pipeline_parity = { repo, method, findings, scorer }` alongside
+  `agents_applied` so a skip is visible, never silent. Fix 🔴/🟡 and re-run until the mirror (and
+  thus the pipeline) has nothing to say. Repos with no review-pipeline dir: generic lenses only
+  (`agents_applied: "standard-lenses"`).
+- **Comment-hygiene lens (every repo, prompts or not).** The repo prompts govern conventions/bugs, not
+  comment CONTENT — so flag here any comment carrying a ticket id, another ticket's scope/future
+  rationale ("owned by another story", "added there"), or state that rots when other work lands (env/host/version
+  specifics, a "re-confirm when…" TODO). Comments state only what is durably true of THIS code — see
+  implement-ticket's "Comments are a smell".
+- Instruction: read the actual diff (`git -C <path> diff origin/<target>...HEAD` if committed this
+  round, else the working-tree diff vs the same base) **and** the full content of each changed file —
+  blast radius isn't visible from a hunk alone. Findings use `/review`'s severity format: 🔴 **Bug/
+  Blocker** · 🟡 **Should fix** · ⚪ **Minor/style**, each with a concrete fix, not just a description
+  (**REQUIRED: superpowers:requesting-code-review** — nothing waved as "too simple to flag").
+- The agent is **read-only** — it reports findings, it does not edit files. Fixing stays with this
+  session, the same separation `/review` itself uses for the same reason: a reviewer that edits its
+  own findings isn't an independent check anymore.
+
+After dispatch, set that repo's `fresh_review_progress[<repo>].status = "mid_round"` before acting on
+the findings (so a compaction between dispatch and fix/re-check resumes knowing a round is in flight,
+not silently re-dispatching from scratch).
+
+**Auto-fix 🔴 and 🟡 findings** — same discipline as `implement-ticket`'s self-review HIGH-auto-fix:
+apply the fix, re-run the affected repo's build/test check, then dispatch **one** more round for that
+repo (`round: 2`) to confirm clean. **Bounded at 2 rounds per repo** — if 🔴/🟡 remain after round 2,
+do not loop again and do not silently proceed: **STOP**, show the user exactly what remains, and ask
+how to proceed (fix and re-run, or explicitly accept the residual — set `status: "user_accepted"` for
+the human to weigh at the review gate; never a silent pass-through). A repo that comes back clean →
+set `status: "clean"` immediately, don't wait for the others.
+
+**⚪ Minor/style findings never block.** Carry them forward: save
+`review_push.fresh_review_notes: [{ repo, finding }]` in the state, so they surface at the code review
+gate alongside the opened diff as context, not a blocker.
+
+Before Step 4: record `review_push.fresh_review: { rounds_run, blockers_found, blockers_fixed,
+notes_carried, agents_applied, pipeline_parity }` (`agents_applied` = the repo prompt files each pass
+applied, or `"standard-lenses"` where a repo has none; `pipeline_parity` = the harness-mirror record —
+a missing/empty value on a repo that HAS a review-pipeline dir is a skipped mandatory mirror). Journal
+any fix that deviated from the plan's stated approach
+(`append-journal.sh <ticket> DECISION "fresh-review caught <X>, fixed by <Y>"`).
+
+**Only once clean (or explicitly accepted by the user) does Step 4 run** — the branch, commit, push,
+and browser-open sequence below never runs on a diff this step hasn't cleared.
+
+---
 
 ## Step 4 — Branch, commit, push, MR links
 
@@ -296,25 +376,30 @@ bash "$WORKSPACE_ROOT/.claude/scripts/create-branch.sh" --repo <repo> --branch <
 #    global Claude Code default. prepare-mr.sh filters Co-Authored-By out of its no-body check, so a PASS
 #    there does NOT mean the trailer is wanted (team uses it 0× on the integration/main branches).
 
-# 3b. CURRENT-WITH-TARGET GATE — NEVER push (or share an MR link for) a branch that is behind its
-#     MR target. The target advances while you work, so the Step-3 base-freshness check is NOT enough on
-#     its own — re-verify at the LAST moment, right before push:
+# 3b. CURRENT-WITH-TARGET GATE — NEVER push (or share an MR link for) a branch behind its MR target.
+#     The target advances while you work, so Step-3's base-freshness check is NOT enough — re-verify at
+#     the LAST moment, right before push:
 #       TARGET = plan.mr_target_branch if set, else the repo's default integration branch (what prepare-mr resolves)
 #       git -C "$WORKSPACE_ROOT/<repo>" fetch origin -q
 #       behind=$(git -C "$WORKSPACE_ROOT/<repo>" rev-list --count <branch>..origin/<TARGET>)
-#     If behind != 0, bring the branch current BEFORE pushing (do not push a behind branch):
+#     If behind != 0, bring the branch current BEFORE pushing (never push a behind branch):
 #       git -C "$WORKSPACE_ROOT/<repo>" rebase origin/<TARGET>          # stash launch/noise configs first if it blocks
-#       git -C "$WORKSPACE_ROOT/<repo>" submodule update --init Shared  # a moved target can move the shared submodule pointer
+#       git -C "$WORKSPACE_ROOT/<repo>" submodule update --init shared  # a moved target can move the shared submodule pointer
 #       rebuild + rerun the affected tests (the rebase replays your commit onto new code) → re-confirm green
-#       (the green claim needs fresh output — REQUIRED: superpowers:verification-before-completion;
-#        if the rebase introduces a failure, root-cause it via REQUIRED: superpowers:systematic-debugging
-#        before re-attempting — a rebase conflict/break is not a "retry until it passes" situation)
-#     then push with --force-with-lease (the rebase rewrote the tip), and re-check behind == 0.
-#     This gate holds EVEN when shipping ad-hoc (hand-rolled git, outside a full /push-ticket run) — it is
-#     exactly what prevents an MR that opens "N commits behind target". Do not hand-roll a push that skips it.
+#       (fresh output — REQUIRED: superpowers:verification-before-completion; a rebase conflict/break is
+#        root-caused via REQUIRED: superpowers:systematic-debugging, not "retried until it passes")
+#     then push (step 4). Passing --target to push-branch.sh is the MECHANICAL BACKSTOP for this gate —
+#     it refuses a behind-target push — so it holds even for ad-hoc/hand-rolled shipping. Re-check behind == 0.
 
-# 4. Push
-bash "$WORKSPACE_ROOT/.claude/scripts/push-branch.sh" --repo <repo> --branch <plan.branch>
+# 4. Push — via the script so the sanctioned push is auto-approved (the gate was the verification
+#    approval in Step 2; the push itself is plumbing). NO --force flag: push-branch.sh decides force
+#    internally — a normal push first, auto-retried with --force-with-lease only if the tip was
+#    rewritten this run (rebased at the 3b gate, or amended/reworded). Keeping the Claude-visible
+#    command flag-free is what stops the harness force-push guard from prompting on a re-push.
+#    ALWAYS pass --target <TARGET> (the SAME target resolved at 3b): push-branch.sh then REFUSES a
+#    behind-target push. NEVER chain the 3b behind-check into this push command — read behind==0
+#    first, THEN push. (Raw `git push --force` stays denylist-caught.)
+bash "$WORKSPACE_ROOT/.claude/scripts/push-branch.sh" --repo <repo> --branch <plan.branch> --target <TARGET>
 
 # 5. Get MR URL — pass --target if plan.mr_target_branch is set (stacked MRs)
 #    Otherwise omit --target and the script resolves the default integration branch.
@@ -328,9 +413,44 @@ else:
 # Creating the MR is the user's action — it notifies reviewers and is visible to the whole team.
 ```
 
+**Then branch by mode:**
+
+**Review mode → record + hand over the DIFF, stop.** From prepare-mr.sh's URL derive the **compare URL**
+(`<repo-web-url>/-/compare/<target>...<url-encoded-branch>`), then hand the diff to the user via **Menu A**
+([../complete-ticket/review-presentation.md](../complete-ticket/review-presentation.md)) — default
+(option 1) opens THAT compare URL in the browser (PowerShell `Start-Process '<url>'`, single-quoted), never
+the MR-creation URL, so an MR isn't created by accident mid-review. Save `review_push` to the state (helper): `{ branches: { <repo>: { branch, commit, target,
+compare_url } }, approved: false }`, **clear the flow marker** (`set-flow.sh <ticket> --clear` — the
+review push is COMPLETE, not mid-execution; the `review_push` block + complete-ticket's routing row
+`implemented + review_push !approved` own the gate stop, and a lingering `review_pushed` marker would
+make the next session's detector report MID-FLOW and mask new QA/review feedback), print the
+pushed-branch summary, and **return — complete-ticket owns the code review gate.**
+
+> **Every successful `push-branch.sh` call hands the diff over via Menu A** (the first push, a re-push
+> after feedback, a handover re-push because the target moved) — PRESENT the menu and **wait**; the
+> browser opens only on the user's option-1 / bare-confirmation reply, **never before** (observed in
+> practice: auto-opening with the menu skipped was bounced at the gate). On that reply, re-open on
+> every push — the standing instruction: "any time we push code I'll know in my browser about the
+> changes"; never skip the re-open on a browser-default because "it's just a re-push." If the user
+> chose inline review (2/3), show only the DELTA on a re-push, not the full diff. Same rule wherever
+> `push-branch.sh` is called (`address-review`, `resolve-conflicts`).
+
+Re-runs after review feedback: amend the existing commit (keep the exact `plan.commit` message),
+re-run the 3b currency gate, push (the script auto-force-with-leases the rewritten tip), refresh `review_push`, and
+**re-hand the diff via Menu A** (per the rule above).
+
+**Handover mode → MR links.** Re-run the 3b current-with-target gate on each branch (the target moved
+while the user reviewed/verified; rebase + retest + re-push via push-branch.sh if behind — it
+force-with-leases a rewritten tip internally; never hand-roll a `--force`), then run prepare-mr.sh per
+repo and continue to Step 5.
+
 ---
 
-## Step 5 — Final output
+## Step 5 — Final output (handover mode only)
+
+**Open each MR-creation URL in the user's browser as you present it** (Windows: PowerShell
+`Start-Process '<url>'` — single-quote it; `cmd start` breaks on the `&` in the query string).
+The user still creates the MR themselves — you only open the page.
 
 ```
 ✓ PROJ-XXX complete — open these MRs:
@@ -367,8 +487,6 @@ MR description (copy-paste):
 ```
 
 ---
-
-> **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
 
 ## Step 6 — Mark shipped
 

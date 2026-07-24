@@ -6,6 +6,10 @@ Thumbs.db
 .idea/
 .vs/
 
+# Local working specs/plans and execution scratch — not part of the published toolset.
+docs/superpowers/
+.superpowers/
+
 # Personal Claude approval cache — regenerated every session, never commit.
 **/.claude/settings.local.json
 

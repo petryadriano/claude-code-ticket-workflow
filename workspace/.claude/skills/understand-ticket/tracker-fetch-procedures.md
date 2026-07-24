@@ -4,7 +4,7 @@ Reference for **understand-ticket Step 3 (Fetch from the tracker)**. The exact M
 custom-field discovery, comment-pagination handling, wiki/mockup/attachment retrieval, and the
 tool-result parsing rule. Use the **exact parameters** below — do not deviate.
 
-> The MCP tool names below (`getIssue`, `getIssueRemoteIssueLinks`, `searchIssues`, `getWikiPage`,
+> The MCP tool names below (`get_issue`, `get_issue_remote_links`, `search_issues`, `get_wiki_page`,
 > `fetch`) are the tracker's MCP server's tools — substitute your tracker's actual MCP tool names and
 > the `cloudId` / workspace identifier it expects. Keep the call *shape*, parameters, and ordering as
 > written.
@@ -20,7 +20,7 @@ Fire all three calls in one message batch.
 
 **Call 1 — Main ticket:**
 ```
-mcp__tracker__getIssue
+mcp__tracker__get_issue
   cloudId:               "<your-tracker-cloud-id>"
   issueIdOrKey:          "<ticket>"
   responseContentFormat: "markdown"
@@ -31,7 +31,7 @@ mcp__tracker__getIssue
 ```
 
 > **Why these fields:**
-> - `customfield_ac` — Acceptance Criteria live here in this tracker instance (the `description` field does not hold them). Missing it means missing every AC. See [[reference-tracker-calls]].
+> - `customfield_ac` — the PRIMARY Acceptance Criteria field in this tracker instance. Missing it usually means missing every AC. (Step 4 also checks the description's AC / Expected-Result sections — both sources count.)
 > - `customfield_epiclink` (Epic Link) and `parent` — both point at the epic; use whichever is set.
 > - `customfield_sprint` (Sprint), `subtasks`, `components` — downward/scheduling context the curated list used to drop. `subtasks` are child issues to read like dependencies; `components` can route repos.
 
@@ -44,14 +44,14 @@ mcp__tracker__getIssue
 
 **Call 2 — Remote links (wiki pages, MRs, external deps):**
 ```
-mcp__tracker__getIssueRemoteIssueLinks
+mcp__tracker__get_issue_remote_links
   cloudId:      "<your-tracker-cloud-id>"
   issueIdOrKey: "<ticket>"
 ```
 
 **Call 3 — Epic/parent** (only if `parent.key` exists — skip entirely if no parent):
 ```
-mcp__tracker__getIssue
+mcp__tracker__get_issue
   cloudId:               "<your-tracker-cloud-id>"
   issueIdOrKey:          "<parent.key>"
   responseContentFormat: "markdown"
@@ -59,14 +59,13 @@ mcp__tracker__getIssue
                           "status", "labels"]
 ```
 
-**Comment pagination check:** after receiving the main ticket response, check if `comment.total > comment.comments.length`. If so, the comment list was truncated — log a warning and note that only the first N of M comments were returned. In that case, re-fetch using the tracker's query language to get later comments:
-```
-mcp__tracker__searchIssues
-  cloudId:               "<your-tracker-cloud-id>"
-  query:                 "issue = <ticket> ORDER BY comment ASC"
-  responseContentFormat: "markdown"
-  fields:                ["comment"]
-  maxResults:            1
+**Comment pagination check:** after receiving the main ticket response, check if `comment.total > comment.comments.length`. If so, the comment list was truncated — log a warning and fetch the remaining comments via the tracker's REST comments endpoint (paged with `startAt`; the MCP issue fetch has no comment-paging parameter, and a re-fetch via the tracker's query language returns the same truncated list):
+```bash
+# creds: same $HOME/.tracker-creds used by fetch-attachment.sh (email=/token=/host=)
+EMAIL=$(sed -n 's/^email=//p' "$HOME/.tracker-creds" | tr -d '\r'); TOKEN=$(sed -n 's/^token=//p' "$HOME/.tracker-creds" | tr -d '\r')
+HOST=$(sed -n 's/^host=//p' "$HOME/.tracker-creds" | tr -d '\r')
+curl -sf -u "$EMAIL:$TOKEN" "https://$HOST/rest/api/3/issue/<ticket>/comment?startAt=<N>&maxResults=50" -o "$WORKSPACE_ROOT/<ticket>.comments.json"
+# then parse with node -e (never jq) and delete the temp file
 ```
 
 **After fetching, immediately read and record:**
@@ -87,7 +86,7 @@ Wiki pages **can** be read directly — unlike attachment binaries — so do not
 For each unique wiki URL, extract the page id and fetch the body:
 
 ```
-mcp__tracker__getWikiPage
+mcp__tracker__get_wiki_page
   cloudId:       "<your-tracker-cloud-id>"
   pageId:        "<id>"          # the numeric id in /wiki/spaces/<SPACE>/pages/<id>/<slug>,
                                  # OR the tiny-link code from /wiki/x/<code> URLs
@@ -126,8 +125,47 @@ For **each** attachment whose content matters (images/mockups/specs — i.e. nea
    ```bash
    bash "$WORKSPACE_ROOT/.claude/scripts/fetch-attachment.sh" <attachmentId> "$WORKSPACE_ROOT/.claude/tickets/.att/<ticket>/<filename>"
    ```
-   - `OK|<path>` → **Read `<path>`** with the Read tool (it renders images / reads PDFs). Describe every
-     visible UI element, label, and value. Mark the attachment **read** and drop it from the gap list.
+   - `OK|<path>` →
+     - **`mimeType` starts with `video/`** → the Read tool always fails on video binaries ("cannot
+       read binary files") — don't attempt it. Check for `ffmpeg` first:
+       ```bash
+       command -v ffmpeg
+       ```
+       - **Present** → extract frames at a fixed interval and Read each as an image:
+         ```bash
+         mkdir -p "$WORKSPACE_ROOT/.claude/tickets/.att/<ticket>/frames"
+         ffmpeg -i "<path>" -vf "fps=1/3,scale=1280:-1" \
+           "$WORKSPACE_ROOT/.claude/tickets/.att/<ticket>/frames/t_%03d.png" -hide_banner -loglevel error
+         ```
+         (3-second spacing keeps a typical <2min screen recording to a reviewable frame count; widen
+         the interval for a longer recording so the total stays roughly under 20 frames.) **Read every
+         frame in order** and describe the UI state changes chronologically, noting which frame
+         evidences which repro step. Frames only capture *visual* state at sampled instants — not
+         motion between them, not audio, and if the interval undersamples a specific moment the video
+         may still leave a gap. In particular, **check whether the last frame actually reaches the
+         outcome the ticket text describes**: a short recording can end mid-repro (e.g. right after
+         the setup steps, before the step that shows the actual bug) — if the last frame's timestamp
+         is close to the video's total duration (`ffmpeg -i <path>` reports `Duration:`) and still
+         hasn't shown the described outcome, say so explicitly rather than assuming the video covers
+         it. Mark the attachment **read** (cite which frames support which claims) and drop it from
+         the gap list unless that duration check found a real hole — in which case it's a **gap**, not
+         a read: log it under 7b.2 with the specific detail the video didn't reach. Delete the
+         extracted frames afterward (`rm -rf` the `frames/` dir) — `.att/` is scratch.
+       - **Absent** → this is the one-time setup case, same shape as the `NOAUTH` case below: tell the
+         user _"I can read video attachments if `ffmpeg` is installed — this is normally handled once
+         per machine by `/setup`; if that was skipped, run `winget install --id Gyan.FFmpeg -e
+         --source winget` (Windows) / `brew install ffmpeg` (macOS) / `apt-get install ffmpeg` (Linux)
+         yourself, then let me know and I'll retry."_ If they install it, retry this attachment. If
+         they decline or it's not feasible right now, fall through to the gap path: mark **NOT READ ✗**
+         with reason "video binary, ffmpeg not available", then per
+         **[coverage-and-gaps.md](coverage-and-gaps.md)** evaluate whether the ticket's own text
+         (repro steps, Actual/Expected Result, comments) already narrates the same content, and
+         record the resulting criticality (LOW if fully redundant with text already read, HIGH if the
+         video is the only source for some claim) so the gap list in 7b.2 carries a real
+         recommendation, not just a flat "unread."
+     - **Otherwise** (image/PDF/etc.) → **Read `<path>`** with the Read tool (it renders images / reads
+       PDFs). Describe every visible UI element, label, and value. Mark the attachment **read** and
+       drop it from the gap list.
    - `NOAUTH|…` → no token configured yet → **run the one-time setup, then retry the download.** Walk
      the user through it (this enables auto-reading of attachments for *every* future ticket):
      1. Create a token in your tracker's account security / API-tokens settings.
@@ -149,11 +187,21 @@ For **each** attachment whose content matters (images/mockups/specs — i.e. nea
 > The `.att/` download dir is scratch — it lives under `.claude/tickets/`, which is outside any git
 > repo. Do not commit downloaded binaries.
 
-## Parsing tool-result JSON — use `node` or PowerShell, not `jq`
+## Parsing tool-result JSON — prefer `node -e`, not `jq`, not PowerShell property chains
 
 When a large MCP response (e.g. a tracker issue) is saved to a tool-result file and you need to pull
-fields out of it, parse it with `node -e` or PowerShell `ConvertFrom-Json` — both are always present.
-**`jq` is not installed** in Git Bash on Windows dev machines and fails with `command not found`.
+fields out of it, parse it with `node -e` (via the Bash tool). **`jq` is not installed** in Git Bash
+on Windows dev machines and fails with `command not found`.
+
+**Prefer `node -e` over PowerShell for this.** PowerShell `ConvertFrom-Json` works, but drilling into
+nested fields needs property-chain indexing (`$json.issues.nodes[0].fields...`) and often string
+interpolation with subexpressions (`"Total: $($comments.Count)"`) — Claude Code's PowerShell command
+classifier flags both ("Command invokes .NET methods", "Command contains subexpressions $()") as
+their own always-ask categories, independent of any `permissions.allow` rule, the same way Bash's
+exec-wrapper commands (`watch`, `find -exec`) can't be auto-approved by a prefix rule either. So a
+one-liner drilling into 2-3 fields can prompt 2-3 separate times. `node -e` runs through the Bash
+tool instead, which the lifecycle's default-allow hook already covers end-to-end — no per-field
+prompts. Only fall back to PowerShell if `node` is somehow unavailable (it should always be present).
 
 **Parse to stdout — never write into `.claude/**` from inline node.** The parse exists to bring
 fields into context, so print them. Do **not** `fs.writeFileSync`/`mkdir -p` into `.claude/…`

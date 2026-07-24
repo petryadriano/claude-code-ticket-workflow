@@ -1,6 +1,6 @@
 # Build & type-check diagnostics
 
-Reference for **implement-ticket Step 4 (Build check)**. Load this when a build, type-check, or lint
+Reference for **implement-ticket Step 3 (Build check)**. Load this when a build, type-check, or lint
 run produces output you are not sure how to read.
 
 > **The general discipline — read the COMPLETE error output and find the root cause before
@@ -25,6 +25,15 @@ signature. Distinguish these classes:
 | **File-lock** error ("could not copy/write … in use by another process") | A running process (e.g. the app you started) is holding the built binaries | Stop that process, then rebuild. Never treat as a code error. |
 | **Stale-cache / incremental-build** error (can't read a cache/temp file, "rebuilding completely") | A stale incremental-build cache, or a leftover build-server / worker process holding caches | Clear the build cache / restart the build server, then rebuild. Write the FULL log to a file and grep for real errors — cache noise otherwise buries them. |
 | A nonzero **error count with no actual error lines** | Transient restore/lock state, typically right after a pull or a fresh dependency restore | Re-run the build once. Only a *repeatable* count with visible error lines is real. |
+| Dozens of "assets/package graph not found" style errors, all at once | **Workspace never restored** (fresh clone/workspace) — environmental, not a code failure | Run your install/restore command once, then rebuild with the normal build command. Do not diagnose the changed code from these. |
+
+**A test harness can be broken at baseline — prove it before treating the failure as yours.** A repo's
+test runner can fail on config it ships broken (e.g. a validation error for a setup file the repo doesn't
+actually contain). When a suite fails **before running any test** (config/validation errors, missing
+modules the repo never had), verify against an untouched baseline (`git stash` your change and re-run, or
+run in a sibling workspace): still failing → pre-existing broken harness. Record the existing-tests gate
+as *blocked-at-baseline* with that evidence — do not silently skip it, do not fix the harness inside a
+ticket-scoped MR, and confirm via grep that no test in the broken suite covers your changed code.
 
 **Pre-existing compile break in an upstream file unrelated to the ticket** — before hand-fixing it,
 check whether an in-flight upstream commit already fixes it (`git -C <repo> log origin/<base> --oneline -- <file>`
@@ -44,6 +53,10 @@ that the build does not also report.
 ```bash
 <type-check command>   2>&1 | tail -20
 ```
+**There may be no single root type-check config** — a UI repo can carry type-checking only in specific
+sub-packages, with the repo's own root left untyped. Glob for the relevant config under the changed path
+and run the check only where one applies. A change touching only server-rendered templates/backend files
+has no type-check coverage — record the check as N/A with that reason rather than silently skipping.
 Type errors are caught here — do not skip even if no new component file was created (existing types may
 have been broken by your change).
 

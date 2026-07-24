@@ -39,17 +39,31 @@ esac
 
 TICKETS_DIR="$BASE/.claude/tickets"
 TARGET="$TICKETS_DIR/$TICKET.json"
+TMP="$TARGET.tmp.$$"
 mkdir -p "$TICKETS_DIR"
+trap 'rm -f "$TMP" 2>/dev/null || true' EXIT
 
 if [ "${2:-}" = "--clear" ]; then
-  node -e 'const f=require("fs"),p=process.argv[1],t=process.argv[2];const o=f.existsSync(p)?JSON.parse(f.readFileSync(p,"utf8")):{ticket:t};o.flow=null;f.writeFileSync(p,JSON.stringify(o,null,2));' "$TARGET" "$TICKET"
+  node -e 'const f=require("fs"),p=process.argv[1],tmp=process.argv[2],t=process.argv[3];const o=f.existsSync(p)?JSON.parse(f.readFileSync(p,"utf8")):{ticket:t};o.flow=null;f.writeFileSync(tmp,JSON.stringify(o,null,2));' "$TARGET" "$TMP" "$TICKET"
 else
   SKILL="${2:-}"; STEP="${3:-}"; LABEL="${4:-}"
   if [ -z "$SKILL" ] || [ -z "$STEP" ] || [ -z "$LABEL" ]; then
     echo "usage: set-flow.sh <ticket> <active_skill> <step> <step_label>   |   set-flow.sh <ticket> --clear" >&2
     exit 2
   fi
-  node -e 'const f=require("fs"),p=process.argv[1],t=process.argv[2];const o=f.existsSync(p)?JSON.parse(f.readFileSync(p,"utf8")):{ticket:t};o.flow={active_skill:process.argv[3],step:Number(process.argv[4]),step_label:process.argv[5],updated_at:new Date().toISOString()};f.writeFileSync(p,JSON.stringify(o,null,2));' "$TARGET" "$TICKET" "$SKILL" "$STEP" "$LABEL"
+  # A non-numeric STEP must fail loudly, not silently serialize as `step: null` (Number() on
+  # non-numeric input yields NaN, which JSON.stringify emits as null with no error) — a typo'd
+  # arg from the calling skill would otherwise write structurally-valid-looking, wrong state.
+  case "$STEP" in
+    ''|*[!0-9]*) echo "error: <step> must be a non-negative integer, got '$STEP'" >&2; exit 2 ;;
+  esac
+  node -e 'const f=require("fs"),p=process.argv[1],tmp=process.argv[2],t=process.argv[3];const o=f.existsSync(p)?JSON.parse(f.readFileSync(p,"utf8")):{ticket:t};o.flow={active_skill:process.argv[4],step:Number(process.argv[5]),step_label:process.argv[6],updated_at:new Date().toISOString()};f.writeFileSync(tmp,JSON.stringify(o,null,2));' "$TARGET" "$TMP" "$TICKET" "$SKILL" "$STEP" "$LABEL"
 fi
+
+# Atomic replace — same guarantee as save-state.sh: a crash/kill mid-write leaves the ORIGINAL
+# file intact (rename is atomic on the same filesystem), never a truncated/corrupt ticket state.
+# This is the highest-frequency state write in the whole lifecycle, so it gets the same guarantee
+# as the full save path, not a weaker one.
+mv -f "$TMP" "$TARGET"
 
 echo "$TARGET"

@@ -1,5 +1,5 @@
 ---
-description: Bring up the stack for automated verification + debugging — the API (working-tree code under test), auth, and the UI, all pointed at your LOCAL API — via Docker compose or local processes, then report readiness + the local and QA-comparison URLs. This is the stack bring-up layer that verify-ticket assumes. Usage: /start-stack [PROJ-XXX]
+description: Bring up the stack for automated verification + debugging — the API (working-tree code under test) and the UI pointed at your LOCAL API (auth only when auth code itself is under test; deployed QA auth serves auth otherwise) — via Docker compose or local processes, then report readiness + the local and QA-comparison URLs. This is the stack bring-up layer that verify-ticket assumes. Usage: /start-stack [PROJ-XXX]
 arguments:
   - name: ticket
     description: Optional tracker ticket ID — when given, scopes what to bring up from its plan.repos + test_scope. Without it, brings up the stack for ad-hoc debugging.
@@ -20,8 +20,7 @@ allowed-tools:
 `start-stack` is the **stack bring-up layer** — it gets a runnable stack up so `verify-ticket` has
 something to run its specs against and so you can debug by hand. It is the mechanism behind the "ensure
 the stack is up" precondition that `verify-ticket` (Step 2) and `implement-ticket`'s visual checks
-(Step 6) assume — the design doc flagged bring-up as the biggest open gap
-(`docs/automated-verification-design.md`, Phase 1), and this fills it.
+(Step 6) assume — bring-up was long the biggest open gap and this fills it.
 
 It is **not** the evidence layer. It brings the stack up and reports URLs; it does **not** run specs,
 collect evidence, or judge ACs — that stays in `verify-ticket`.
@@ -38,6 +37,124 @@ collect evidence, or judge ACs — that stays in `verify-ticket`.
 > orchestrator over them. Those don't exist yet — until they do, this skill uses the recipes below
 > directly. When a `run-<service>` skill is present for a service, prefer invoking it.
 
+## ⭐ Canonical recipe — ONE command (use this first; stop improvising)
+
+Bringing the local env up for record-save testing was drifting every session (different paths,
+forgotten steps, failures surfacing on the user). The fix is a single deterministic script that does
+the wiring, runs a **mandatory smoke check**, and only prints a URL once the whole chain is proven:
+
+```bash
+# Backend change (api/…): local API + async/background feature OFF + frontend → local API
+bash "$WORKSPACE_ROOT/.claude/scripts/bring-up-local.sh" --scenario backend  --frontend devserver --plan <recordId>/<versionId>
+# Frontend-only change: no local API, frontend → deployed QA API
+bash "$WORKSPACE_ROOT/.claude/scripts/bring-up-local.sh" --scenario frontend --frontend devserver --plan <recordId>/<versionId>
+# High-fidelity (whole web host in Docker) — swap --frontend docker (slower)
+bash "$WORKSPACE_ROOT/.claude/scripts/bring-up-local.sh" --scenario backend  --frontend docker    --plan <recordId>/<versionId>
+# View-render change (<view-service>): local <view-service> (sync gen, no background-job queue, cache-bypass)
+# + <web-host> pointed at it. Add --with-api if the API is also under test.
+bash "$WORKSPACE_ROOT/.claude/scripts/bring-up-local.sh" --scenario view --view <viewDefId> [--with-api]
+# Admin / server-rendered screens: <web-host> (assets built, config override applied)
+bash "$WORKSPACE_ROOT/.claude/scripts/bring-up-local.sh" --scenario admin [--with-api]
+```
+
+**Managing a running stack — never re-derive it by hand** (the state file
+`$WORKSPACE_ROOT/.claude/local-stack.state` remembers scenario, ports, and applied bypasses):
+
+```bash
+bash "$WORKSPACE_ROOT/.claude/scripts/bring-up-local.sh" --doctor               # preflight a (fresh) workspace: BLOCK vs auto-heal gaps
+bash "$WORKSPACE_ROOT/.claude/scripts/bring-up-local.sh" --status               # what is up + which bypasses applied
+bash "$WORKSPACE_ROOT/.claude/scripts/bring-up-local.sh" --restart api          # changed API code → rebuild+restart ONLY it
+bash "$WORKSPACE_ROOT/.claude/scripts/bring-up-local.sh" --restart view         # same for the view-service (host untouched)
+bash "$WORKSPACE_ROOT/.claude/scripts/bring-up-local.sh" --restart host [--assets]        # host; --assets forces the asset rebuild
+bash "$WORKSPACE_ROOT/.claude/scripts/bring-up-local.sh" --restart devserver [--spa-core]  # SPA; --spa-core rebuilds its core package first
+bash "$WORKSPACE_ROOT/.claude/scripts/bring-up-local.sh" --down                 # stop services — temp edits KEPT (help the next ticket)
+bash "$WORKSPACE_ROOT/.claude/scripts/bring-up-local.sh" --down --clean         # full teardown: also revert every temp edit
+bash "$WORKSPACE_ROOT/.claude/scripts/bring-up-local.sh" --revert <id|all>      # selectively revert one temp edit (ids: featureflag spa_host view_sync view_nocache host_overrides)
+bash "$WORKSPACE_ROOT/.claude/scripts/bring-up-local.sh" --guard                # list temp edits present; exit 1 if any
+```
+
+**After a code change, `--restart <the-changed-service>` is the whole answer** — it re-applies the
+right bypasses, rebuilds only that service, and re-runs the smoke when a record is recorded. Never
+rebuild the frontend for a backend change (observed in practice: churning a working frontend broke it).
+
+**Services stop THEMSELVES — never make the user run `--down`.** Every bring-up/restart arms an
+idle watchdog: it samples real usage (ESTABLISHED connections — an open tab or a running spec
+counts) and auto-runs plain `--down` after 60 idle minutes (`--ttl <min>` to tune, `--ttl 0` to
+disable). `--down` remains for an immediate stop; `--status` shows whether the watchdog is armed.
+
+**Temp edits persist across tickets BY DESIGN** (they speed up the next ticket's bring-up). Safety is
+layered, not eager-revert: `push-branch.sh` hard-blocks any COMMITTED bypass, and complete-ticket's
+entry checks pending edits against the new ticket's scope, reverting only conflicts via `--revert <id>`
+(e.g. a ticket that changes the bypassed feature flag itself must not run with that bypass masking
+real behavior). Env-gates remain an optional future hardening — spec in
+[local-bypass-gates.md](local-bypass-gates.md); the script auto-prefers a gate when the source
+carries one.
+
+### Decide the scenario first — and for backend/frontend, ALWAYS offer the user the Docker-vs-devserver choice
+
+| Scenario | Runs locally | Bypasses | UI surface points at |
+|---|---|---|---|
+| **frontend** (SPA-only change) | frontend only | none | deployed **QA API** |
+| **backend** (record-save / API change) | **API** `:5210` | async/background feature **off** (sync save path) | SPA → **local API** |
+| **view** (`<view-service>` change) | **`<view-service>`** `:5211` + **`<web-host>`** `:5000` (+ API with `--with-api`) | `<view-service>` **sync** (no background-job queue) + **cache-bypass** (always recompute) | host's view-service-URL config → **local `<view-service>`** |
+| **admin** (server-rendered/host change) | **`<web-host>`** `:5000` (+ API with `--with-api`) | none (host IS the code under test) | host's API-URL config → local API only with `--with-api` |
+
+| Frontend mode | Fidelity | Cost | Use when |
+|---|---|---|---|
+| **devserver** (`<spa>` only) | `<spa>` only; data-host override | Fast | quick iteration |
+| **docker** (whole `<web-host>`) | High — QA-like, both host+SPA, server-side auth | Slow (Docker needs enough memory + a raised Node heap for the SPA compile — adapt to your stack) | parity / final check |
+
+Docker is the better simulation of QA but is expensive — **present both options to the user and let them
+choose per the situation**; don't silently pick one.
+
+### The load-bearing facts the script encodes (why hand-rolling kept failing)
+
+1. **The async/background-processing flag is a *frontend+backend* concern.** The frontend picks the
+   **save path** by it: off → the synchronous save endpoint (runs your changed code in-process); on →
+   an async/cloud save (your fix won't run locally). The frontend reads the value from its own config
+   endpoint, which hits the **data-API host** — so the **backend bypass propagates to the SPA** *as
+   long as the SPA points at the local API*. One correct edit makes both sync.
+2. **Apply the bypass CRLF-safe.** The feature-flag source file is CRLF; a `\n` string-replace
+   (node/sed) silently no-ops and you ship an API that never bypassed. Use the Edit tool or `perl
+   -0777` (the script does). Rebuild + restart the API after — a stale binary is the classic
+   false-negative.
+3. **The SPA data-host rewrite needs a non-`/` `s///` delimiter** (the URL contains `/`). The script
+   uses `#`.
+4. **Smoke before handoff is non-negotiable:** probe ports → headless render (the record's UI marker
+   appears + requests hit the intended API). (`--smoke-save` is **reserved, not implemented** — prove
+   a save path via the ticket's verify spec; never claim save evidence from the bring-up.) This
+   catches the blank-screen and the wrong-API-host failures *before* the user does. `bring-up-local.sh`
+   fails loudly instead of printing a URL when the smoke fails.
+5. **A `<spa>`-core `src` change needs `dist` rebuilt** before the dev server sees it (the script
+   builds it if missing; `--restart devserver --spa-core` does both, every time you edit the core
+   package).
+6. **`<web-host>`: install is MANDATORY before the asset build** (the script enforces it). Skipping it
+   can make the asset build silently produce NO usable output → the login page itself errors
+   server-side and **every** URL lands on a generic error page — looks like an auth/environment
+   problem, isn't. This single missed step has cost hours in practice; the script's smoke fails on any
+   error-page landing.
+7. **View rendering never works through a generic host-side proxy that only forwards export
+   endpoints** (if your host has one). The `view` scenario instead points the host's view-service-URL
+   config directly at the local `<view-service>` (browser-direct; needs permissive CORS on the
+   view-service), forces **sync** generation (a local background-job queue usually isn't initialized),
+   and **bypasses view-cache reuse** so every render recomputes with the fixed code. Trap: a deployed
+   environment can regenerate/delete your cache entry if someone opens the same view there — another
+   reason the cache-bypass is on.
+8. **Env-vars do NOT reliably override config in every environment shape** (a config source can
+   re-add a per-environment settings file AFTER the env-var source) — which is why the host URL
+   overrides are written into a per-environment config file (script-managed, `--down` reverts) and why
+   the env-gates in [local-bypass-gates.md](local-bypass-gates.md) read the environment variable
+   directly, not through a config/DI layer.
+9. **A backing service needed only at startup can fail silently past an easy check.** If the host
+   crashes at startup with a connection error to a required cache/session store (if your stack has
+   one), a public endpoint answering (auth, other APIs) does NOT prove your network path to THAT
+   specific backing service — probe it directly (e.g. a raw TCP connectivity check to its host:port)
+   before assuming the whole environment is reachable. (Adapt this to your own stack's equivalent
+   backing-service dependency, if it has one.)
+
+If `bring-up-local.sh` can't cover a case, fall back to the manual recipes in Step 3 below — but keep the
+same smoke discipline, and record what you did so it can be folded back into the script.
+
 ## Required disciplines (Superpowers substrate)
 
 - **REQUIRED: superpowers:systematic-debugging** — when a service won't come up (container exits, port
@@ -51,12 +168,16 @@ collect evidence, or judge ACs — that stays in `verify-ticket`.
 ## Step 1 — Decide what to bring up (don't start everything)
 
 If a `<ticket>` was given, read `$WORKSPACE_ROOT/.claude/tickets/<ticket>.json` for `plan.repos`, the AC
-types, and `test_scope` (target environment + impersonation target). Bring up only what the ticket needs, and
-**name what you are deliberately NOT starting**:
+types, and `test_scope` (target environment + impersonation target). **If the state file doesn't
+exist, or exists but has no `plan.repos` (ticket not yet planned)** — don't silently fall through to
+ad-hoc bring-up as if no ticket had been given; that quietly ignores the ticket argument instead of
+honoring it. Stop and say so: _"⚠ `<ticket>.json` <doesn't exist | has no plan.repos yet> — run
+`/plan-ticket <ticket>` first, or tell me which repos to bring up manually."_ Bring up only what the
+ticket needs, and **name what you are deliberately NOT starting**:
 
 - **Backend repos under test** (`api`, `auth`, … in `plan.repos`) → must run
   **locally** so working-tree behavior is exercised.
-- **auth** → bring it up locally whenever anything authenticates (it does).
+- **auth** → usually NOT needed locally — the deployed QA auth serves auth via `E2E_AUTH_URL` (Options B/C). Bring it up locally only when auth code itself is under test.
 - **UI or visual AC** → the UI, **pointed at the local API** —
   served either by the Docker web host or the dev server (Step 3).
 - **No ticket given** → bring up the stack for ad-hoc debugging.
@@ -69,7 +190,12 @@ normally is). **Do not prescribe a credentials refresh / "connect the network" u
 DB host / QA domain not resolving (a probe can't connect) → network connectivity. The one thing worth a proactive check
 is the **toolchain**: Docker (Option A) or the runtime SDK + Node (Option B), per the root CLAUDE.md.
 
-## Step 3 — Bring the stack up (pick A or B; both must point the UI at the local API)
+## Step 3 — Bring the stack up (pick A, B, or C — for A/B the UI must point at the local API; C runs the changed code directly)
+
+> **Before inventing any bring-up — or debugging a broken one — search ALL sibling workspaces for a
+> proven driver:** `<ws>/e2e/_*.mjs` scratch drivers, `<ws>/e2e/tests/*/_*.spec.ts`, `<ws>/e2e/.env`
+> shape, and ticket journals (`<ws>/.claude/tickets/*.journal.md`). This recipe was itself recovered
+> from another workspace after local guessing burned multiple round-trips; reuse beats rediscovery.
 
 ### Option A — Docker compose (one command; production-fidelity build)
 
@@ -83,14 +209,14 @@ cd "$WORKSPACE_ROOT/web" && docker compose --file docker-compose.yml up -d --bui
 
 To make this a real **verification** surface (not just frontend poking), wire it correctly:
 - **Point the web host at your LOCAL API.** From inside the container the host API is `host.docker.internal`
-  (e.g. `https://host.docker.internal:<api-port>`) — set the API base URL the container uses to that, or run
+  (e.g. `https://host.docker.internal:5210`) — set the API base URL the container uses to that, or run
   the API as another service on the same compose network. Only when the web host hits your local API does a
   working-tree **backend** change get exercised. (For a **frontend-only** ticket, hitting a deployed
   env's backend is acceptable — the UI in the `--build local` image is still your working-tree code.)
 - If the config reads cloud credentials, give the container creds (mount the host cloud-config dir or pass
-  exported credentials as env); set a local-only
-  a local-only domain-override setting (= `<your-domain>`) in your per-environment config file for environment
-  resolution. **That override is a debug-only edit — do NOT commit it / add it to `files_changed`.**
+  exported credentials as env); set a local-only domain-override setting (= `<your-domain>`) in your
+  per-environment config file for environment resolution. **That override is a debug-only edit — do
+  NOT commit it / add it to `files_changed`.**
 - **Point the harness at it:** `E2E_UI_URL=https://localhost:<hostPort>` and
   `E2E_UI_PATH=/{environment}/<ui-route>/{recordId}/{versionId}` in `e2e/.env`.
 
@@ -106,7 +232,7 @@ This is what worked end-to-end against a real QA environment — use it as the c
 1. **Local API** — run from the PROJECT dir (so it loads your local config file — which holds any
    secret keys; without it startup may fail):
    ```bash
-   APP_ENV=<qa-env> APP_URL=https://localhost:<api-port> <run command for your API>   # started from the project dir
+   APP_ENV=<qa-env> APP_URL=https://localhost:5210 <run command for your API>   # started from the project dir
    ```
    In `<qa-env>` it loads QA config and resolves the target environment from the request
    token. **No local auth needed** — `E2E_AUTH_URL` points at the deployed QA auth (the token lands
@@ -114,11 +240,28 @@ This is what worked end-to-end against a real QA environment — use it as the c
    - *Gotcha (secure workspaces):* a freshly-built binary can be EDR/AV-blocked ("Access is denied").
      Unblock it once, **or** run it via your runtime's host — but still **from the project dir**
      (launching from elsewhere can resolve the wrong working directory, so your local config won't load).
+   - *Gotcha (overriding config in a deployed-style environment):* env vars do **NOT** reliably
+     override — some config-builder setups re-add a per-environment settings file AFTER the env-var
+     source, so that file's values silently win (observed in practice: a mock-endpoint override was
+     ignored → the run hit the real external service). To override for a run: write the keys into your
+     per-environment config file (typically the LAST config source — wins over the earlier layers),
+     restart the API, and revert the file only AFTER the final run that needs it — a config system with
+     hot-reload can pick up a mid-run revert while the process is still running. Debug-only edit — never
+     commit or stage it.
+   - *Gotcha (parallel workspaces):* the default port is contended across workspaces — pick a
+     per-workspace port (e.g. 5310) via your run command's URL/port setting and set `E2E_API_URL` to
+     match; before killing a listener, confirm the process is actually yours (e.g.
+     `Get-CimInstance Win32_Process` → command line — never kill blind). Stop your API before
+     rebuilding — an orphaned instance can hold build output locks and fail the build. Playwright's
+     report server defaults to port 9323 — pass `npx playwright show-report --port <alt>` if it's taken.
 2. **UI dev server (for UI specs)** — `npm install` once, then run the **dev** server (NOT
    `npm start`, which is a *production* serve that 404s on a missing `dist/`):
    ```bash
-   cd "$WORKSPACE_ROOT/web/<ui>" && AUTOMATED_TEST=true \
-     AUTH_SERVER=https://auth.qa.example.com npm run dev      # EXAMPLE — replace with your app's specifics
+   # Sibling ws1/ws2/ws3 dev servers commonly hold 3000/3001 — a busy port makes `npm run dev` crash
+   # with EADDRINUSE. Probe for a FREE port first, launch there, and point the harness at it.
+   PORT=$(for p in 3000 3001 3002 3003 3004 3005; do curl -sk -o /dev/null --max-time 2 "http://localhost:$p/" || { echo "$p"; break; }; done)
+   cd "$WORKSPACE_ROOT/web/<ui>" && PORT="$PORT" AUTOMATED_TEST=true \
+     AUTH_SERVER=https://auth.qa.example.com npm run dev      # EXAMPLE — replace with your app's specifics; if PORT != 3000, set E2E_UI_URL=http://localhost:$PORT
    ```
    - **🔴 POINT THE UI AT YOUR LOCAL API — the one rule that makes this a working-tree test.** The UI
      resolves its DATA API host from **`ENV_MAP[env].hostname` in `web/<ui>/client/utils.js`** *(EXAMPLE — replace with your app's specifics)*
@@ -127,21 +270,59 @@ This is what worked end-to-end against a real QA environment — use it as the c
      this.** So you MUST override it (debug-only; dev server hot-reloads):
      ```
      // client/utils.js → ENV_MAP.QA_AWS.hostname:   // EXAMPLE — replace with your app's specifics
-     hostname: 'https://localhost:<api-port>',   // was https://api.qa.example.com
+     hostname: 'https://localhost:5210',   // was https://api.qa.example.com
      ```
      Without this, the UI reads ALL data from deployed QA and your working-tree backend is never exercised
      — a backend-populated value (e.g. a new column) renders BLANK while the API returns it,
      and pre-existing columns still show, masking the problem. **This is a debug-only edit — do NOT commit it
-     / add it to `files_changed`.** Confirm in Step 4 that a record request actually hits `localhost:<api-port>`.
+     / add it to `files_changed`.** Confirm in Step 4 that a record request actually hits `localhost:5210`.
    - **`AUTOMATED_TEST=true`** *(EXAMPLE — replace with your app's specifics)* makes the UI emit semantic `data-test` attributes (the plain dev build emits
      NONE). **`AUTH_SERVER`** points auth at the deployed QA auth (no local auth needed). Serves on
-     `http://localhost:3000` (webpack compile ~3 min).
+     `http://localhost:3000` — or the free `PORT` you picked above; set `E2E_UI_URL` to match (webpack compile ~3 min).
    - **Reading the grid:** prefer **`readGrid`** *(EXAMPLE — replace with your app's specifics)* (the proven READ_CONSOLE technique — reads the SELECTED
      row's console row `ConsoleSelection-module-root`, header↔value by left-x, keyed by column LABEL). It
      reads backend-derived values correctly. (`readConsoleGrid`'s data-test base
      cells read blank for those — it's only useful for non-derived columns.)
    - Harness default: `E2E_UI_URL` unset → `http://localhost:3000`, `E2E_UI_PATH` → `/{recordId}/{versionId}`.
+   - **Record UUID must be LOWERCASE in the UI route.** A DB-sourced UUID column can return UPPERCASE;
+     passing it as-is can break record resolution. `.toLowerCase()` any DB-sourced UUID when building
+     the record path.
    - The asserted columns must be **displayed in the record's grid view** (column config) — a per-ticket data precondition.
+
+### Option C — `<web-host>` (legacy admin/server-rendered screens) — proven recipe
+
+For tickets whose surface is a server-rendered screen (Admin > Configuration, Custom Fields,
+Resources, …), the SPA routes above don't reach it — run the host itself. **The "UI → local API"
+rule is satisfied differently here:** for a server-rendered-template/host-code change, the
+working-tree code under test IS the locally-run host — no API rewiring needed. If the ticket ALSO
+changes the core API, additionally point the host's API-URL config at `https://localhost:5210`
+(debug-only edit). This exact sequence is proven end-to-end (login → impersonate → admin screen)
+against a QA environment:
+
+1. **Assets first:** `cd "$WORKSPACE_ROOT/web" && <install command> && <asset-build command>`.
+   Without the built assets present, the login page itself can error server-side (a missing static
+   asset the layout depends on) and **every** URL lands on a generic error page — which looks like an
+   environment/auth problem but isn't. Check this first when the host serves only error pages.
+2. **Run with the environment-domain override as an env var** — no hosts-file/admin rights, no proxies:
+   ```bash
+   cd "$WORKSPACE_ROOT/web" && \
+     <ENVIRONMENT_VAR>=<qa-env> <DOMAIN_OVERRIDE_VAR>=planning.qa.example.com \
+     <run command for your web host>     # listens on http://localhost:5000
+   ```
+   Environment resolution matches the request host against the environment's registered host list;
+   the override substitutes that domain for whatever host the request came in on. **Dead-ends to
+   skip:** a `Host:` header override (curl works, but browser-automation tools reject it — an
+   invalid-argument error, or the header gets stripped by routing) and a resolver-rules-style override
+   (a port suffix can break an exact-match). Debug-only env var — nothing to commit.
+3. **Login + impersonate in ONE browser-context run** — the session cookie does not survive a
+   context close, so script login → impersonate → navigate → assert as one run: open
+   `http://localhost:5000/<environment>`, fill the form (username/password fields, "Sign In" — creds
+   from `e2e/.env`), then click the target user's impersonate action. A widget-based tree/menu
+   component on these screens may need its own JS API to expand (a label click alone only selects) —
+   check the actual component library your host uses.
+4. **Feature flags are a real feature-flag service** for the chosen environment — a flag flip needs a
+   fresh page load (server-rendered config), and it affects the shared environment: restore the flag
+   afterwards.
 
 > Whichever option: the e2e specs don't change — they read `E2E_UI_URL`/`E2E_UI_PATH`. Switching targets
 > is a `.env` change, not a code change.
@@ -151,8 +332,8 @@ This is what worked end-to-end against a real QA environment — use it as the c
 Verify, don't assume (the verification-before-completion instance):
 
 - **Probe each surface** you started:
-  `curl -sk -o /dev/null -w "%{http_code}" --max-time 5 https://localhost:<port>/` (local API, auth, web host,
-  or UI dev server `3000`, … per the root CLAUDE.md port
+  `curl -sk -o /dev/null -w "%{http_code}" --max-time 5 https://localhost:<port>/` (local API `5210`,
+  the web host `8090` (Docker) / `5000` (Option C) or UI dev server `3000`, … per the root CLAUDE.md port
   table). A started container/process that doesn't answer is **not** ready — root-cause via
   systematic-debugging (read its log), don't report green.
 - **Warm the UI before handoff.** A cold dev-server compiles on the FIRST navigation, so an un-warmed UI
@@ -171,9 +352,9 @@ Verify, don't assume (the verification-before-completion instance):
 Then tell the user:
 
 ```
-✓ Stack up for <PROJ-XXX | ad-hoc>  [bring-up: Docker | local processes]:
-  Local API (working-tree):    https://localhost:<api-port>   <or "not needed — UI-only ticket">
-  Local auth:                  https://localhost:<auth-port>
+✓ Stack up for <PROJ-XXX | ad-hoc>  [bring-up: Docker | local processes | web-host]:
+  Local API (working-tree):    https://localhost:5210   <or "not needed — UI-only ticket">
+  Local auth:                  <https://localhost:<auth-port> | "not needed — deployed QA auth">
   UI:                          <E2E_UI_URL + record path>   (verified → local API)
   Not started:                 <list what you deliberately skipped>
 

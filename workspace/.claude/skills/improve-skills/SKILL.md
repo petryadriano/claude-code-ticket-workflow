@@ -11,6 +11,7 @@ allowed-tools:
   - Bash
   - Glob
   - Grep
+  - Skill
 ---
 
 > **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
@@ -87,34 +88,56 @@ bash "$WORKSPACE_ROOT/.claude/scripts/update-standards.sh"
 
 Read files in two passes to avoid loading everything unnecessarily:
 
-**Pass 1 — always read (the 6 lifecycle skills are always relevant):**
+**Pass 1 — always read (the lifecycle skills are always relevant):**
 ```
 .claude/skills/complete-ticket/SKILL.md
 .claude/skills/understand-ticket/SKILL.md
 .claude/skills/plan-ticket/SKILL.md
 .claude/skills/implement-ticket/SKILL.md
+.claude/skills/verify-ticket/SKILL.md
 .claude/skills/push-ticket/SKILL.md
 .claude/skills/improve-skills/SKILL.md
 ```
 
 **Pass 2 — read only if the session touched them or if a proposal requires it:**
 ```
+.claude/skills/start-stack/SKILL.md
+.claude/skills/spike-ticket/SKILL.md
 .claude/skills/new-branch/SKILL.md
 .claude/skills/prepare-mr/SKILL.md
 .claude/skills/sync-repos/SKILL.md
 .claude/skills/resolve-conflicts/SKILL.md
 .claude/skills/address-review/SKILL.md
+.claude/skills/review/SKILL.md
 .claude/scripts/sync-repos.sh
 .claude/scripts/create-branch.sh
 .claude/scripts/prepare-mr.sh
 .claude/scripts/detect-wip.sh
 .claude/scripts/push-branch.sh
 .claude/scripts/rebase-branch.sh
+.claude/scripts/save-state.sh
+.claude/scripts/set-flow.sh
+.claude/scripts/save-test-guide.sh
+.claude/scripts/ensure-e2e.sh
+.claude/scripts/bring-up-local.sh
+.claude/scripts/run-qa-scenario.sh
+.claude/scripts/detect-increment.mjs
+.claude/scripts/lifecycle-autoapprove.mjs
+.claude/scripts/sync-workspace-settings.mjs
+.claude/scripts/update-standards.sh
+.claude/scripts/append-journal.sh
+.claude/scripts/check-token.sh
+.claude/scripts/fetch-attachment.sh
+.claude/scripts/lib-branches.sh
+.claude/scripts/lib-protected.sh
+.claude/scripts/title-hook.mjs
+.claude/scripts/provision-workspaces.sh
+.claude/scripts/ensure-superpowers.sh
+.claude/scripts/ensure-ffmpeg.sh
+.claude/scripts/setup-tracker-token.sh
 ```
 
 ---
-
-> **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
 
 ## Step 1b — Read the ticket context journal (if one exists)
 
@@ -152,6 +175,26 @@ when the fix is to a **skill**, apply it under the writing-skills discipline (St
 
 ---
 
+## Step 2b — Flow-degradation check (every run — keeps the skills from rotting under their own weight)
+
+The skills grow by appending; unchecked, volume itself degrades runs (rules lost in the noise,
+edge-case rules over-applied to simple tickets). Every reflection answers three questions and turns
+each YES into a **trim/predicate proposal** (Step 4), not an addition:
+
+1. **Over-applied?** Did any instruction fire ceremony on a case it wasn't meant for this session
+   (e.g. full verification tax on a trivial ticket)? → scope it with a predicate ("when X…"), don't
+   soften it globally.
+2. **Ignored?** Did the session skip/miss an instruction that exists? That's usually a signal the
+   surrounding section is too heavy to be read — **compress the section**; never fix "ignored" by
+   adding emphasis or repetition.
+3. **Oversized?** `wc -l` the SKILL.md files this session invoked; any file over ~450 lines (or
+   net-grown since the last shared MR) gets a trim proposal before any new addition to it (the
+   skill-size budget, Step 4).
+
+Show the result as a 3-line note (or "no degradation observed") before the proposals.
+
+---
+
 ## Step 3 — Reflect on the session
 
 Review the full session context (or `$context` if provided) and look for:
@@ -182,8 +225,6 @@ Review the full session context (or `$context` if provided) and look for:
 - Verification: was the AUTO/MANUAL split right? Did the AUTO specs actually prove the ACs, and did the coverage matrix catch every variation dimension (or did one case masquerade as full coverage)? Did the evidence pack convince at the review gate? Was the MANUAL guide (for what couldn't be automated) at the right detail level?
 
 ---
-
-> **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
 
 ## Step 4 — Produce improvement proposals
 
@@ -217,6 +258,14 @@ Group proposals by impact:
 
 **Guardrail — never hardcode ticket-specific business logic into a generic skill.** These lifecycle skills are reused by every ticket. Do not bake in specific magic values (enum IDs, status codes, value lists), domain rules, table/column names, or one-ticket SQL. Keep skill guidance **principle-based** ("derive the set from the ticket; add a negative test for excluded values"); the concrete values belong in the ticket/plan/code, not frozen in the skill. If a past proposal added such specifics, treat removing them as a high-impact fix — stale hardcoded business logic silently propagates the original bug to every future ticket.
 
+**Guardrail — skill-size budget (growth must be paid for).** More instruction text is not free: long
+skills dilute attention, get rules over-applied to simple tickets, and burn context the ticket needs.
+Every proposal that ADDS lines to a SKILL.md must state what it trims to pay for them (a duplicated
+rule, an outgrown war story, a rationalization row) — net growth needs an explicit justification, not
+a default. Prefer: tighten an existing rule over adding a sibling rule; a one-line pointer over a
+retold story; a predicate ("when X, do Y") over a new always-on step. If a SKILL.md exceeds ~450
+lines, propose a split/trim as its own high-impact item before adding anything else to it.
+
 **A/B against a known-good reference — the highest-yield reflection.** When the ticket has a known-good
 counterpart — the same feature implemented in another repo/workspace, a sibling or prior ticket that solved
 the same shape, or a reference implementation — **read it and diff the produced code against it, judging by
@@ -232,8 +281,6 @@ Show all proposals before applying any. Ask:
 _"Apply all high-impact changes automatically? I'll show you medium and low ones individually."_
 
 ---
-
-> **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
 
 ## Step 5 — Apply approved changes
 
@@ -317,7 +364,8 @@ that didn't push. Then build the MR-creation URL — ⛔ **never create the MR i
 echo "https://<git-host>/org/ai-development-standards/-/merge_requests/new?merge_request%5Bsource_branch%5D=improve%2F<ticket>_<slug>&merge_request%5Btarget_branch%5D=$DEF"
 ```
 Hand the user, in one message:
-- the **URL** (source/target prefilled by the Git host),
+- the **URL** (source/target prefilled by the Git host) — and **open it in their browser** (Windows:
+  PowerShell `Start-Process '<url>'`, single-quoted; `cmd start` breaks on `&`),
 - the **title**: `<ticket> Improve <short description>`,
 - a **paste-ready MR description**:
 ```

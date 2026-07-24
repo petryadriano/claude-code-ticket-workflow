@@ -22,7 +22,12 @@ context-injection hook at session start (no telemetry, no external egress).
 > track latest, so the pin is enforced by your review discipline, not by the tooling — worth being
 > deliberate about for a shared team repo.
 
-Installing it is a one-time, per-machine **user action** — Claude can't do it for you. In `claude`, run:
+**Machine prerequisites (once):** git, **Node.js**, and the `claude` CLI on PATH — provisioning and
+the lifecycle scripts are bash + node (`/setup` warns and degrades without node).
+
+The plugin installs once per machine — and `/setup` **Step 0b installs it for you** (an idempotent
+`claude plugin install … --scope user`). The manual commands below are the fallback when the
+auto-install reports `nocli`/`failed`. In `claude`, run:
 
 ```
 /plugin install superpowers@claude-plugins-official
@@ -32,9 +37,9 @@ Installing it is a one-time, per-machine **user action** — Claude can't do it 
 After this, every workspace `/setup` creates keeps it enabled automatically — the workspace
 `settings.json` from the template sets `enabledPlugins`, so you only install once.
 
-> **Why it's a real prerequisite, not optional polish.** `/setup` has a **Step 0b** that checks for
-> the plugin and prints this install command if it's missing, and `/complete-ticket` warns at flow
-> entry when it isn't loaded. The coupling is **degradable** — without it the flow still runs and every
+> **Why it's a real prerequisite, not optional polish.** `/setup` has a **Step 0b** that auto-installs
+> the plugin when it's missing (the manual commands above are the fallback), and `/complete-ticket`
+> warns at flow entry when it isn't loaded. The coupling is **degradable** — without it the flow still runs and every
 > gate is intact; you just lose the substrate disciplines (test-first, evidence-before-claims,
 > systematic debugging, …). So the order for a new dev is: **install Superpowers → run `/setup` → open a
 > workspace and run `/complete-ticket PROJ-123`**.
@@ -50,15 +55,16 @@ git clone <your-workflow-repo-url>
 Then run `claude` in the repo folder and call `/setup`.
 
 It first checks/validates your Git host token (prompting if it's missing), then
-asks for a **root directory** (defaults to your code directory — `C:\source` on Windows, `~/source`
-on macOS/Linux) and **how many workspaces** (default `3` → `ws1`, `ws2`, `ws3`), shows you the
+asks for a **root directory** (default: the parent folder of this standards repo, so the workspaces
+sit beside it; `C:\source` on Windows / `~/source` on macOS/Linux offered as the alternative) and
+**how many workspaces** (default `3` → `ws1`, `ws2`, `ws3`), shows you the
 plan, and on your confirmation does this per workspace:
 
 - **links** the shared `skills` + `scripts` into `<workspace>/.claude/` — a *junction* on
   Windows, a *symlink* on macOS/Linux,
 - writes a `CLAUDE.md` that imports the shared conventions doc,
 - drops in `settings.json` from the template,
-- clones + syncs all your repos.
+- clones + syncs all your repos (now includes `qa-automation`, the QA regression suite the lifecycle reuses for e2e).
 
 `/setup` is **idempotent** and **skips any workspace that already has work** — safe to re-run to
 add a workspace or repair one.

@@ -33,8 +33,13 @@ import { test as base, env, query, required } from './auth';
  * local API.
  */
 
-/** UI base URL — the dev server (default) or your app host (set E2E_UI_URL). */
-export const uiUrl = (): string => (process.env.E2E_UI_URL ?? 'http://localhost:3000').replace(/\/$/, '');
+/**
+ * UI base URL — the dev server (default) or your app host (set E2E_UI_URL).
+ * `||`, not `??`: a hand-copied .env.example leaves this as an EMPTY string when uncommented
+ * without a value, which `??` treats as "set" — the UI would then resolve to a relative/blank
+ * URL and fail far from the cause. Empty is never a valid URL here, so it falls back like unset.
+ */
+export const uiUrl = (): string => (process.env.E2E_UI_URL || 'http://localhost:3000').replace(/\/$/, '');
 
 /**
  * Path to a record, appended to `uiUrl()`. Default targets a dev server (`/{recordId}/{versionId}`);
@@ -42,7 +47,7 @@ export const uiUrl = (): string => (process.env.E2E_UI_URL ?? 'http://localhost:
  * `/{environment}/App/{recordId}/{versionId}`. Substitutes `{environment}` (from .env), `{recordId}`, `{versionId}`.
  */
 export function recordPath(recordId: number | string, versionId: number | string): string {
-  return (process.env.E2E_UI_PATH ?? '/{recordId}/{versionId}')
+  return (process.env.E2E_UI_PATH || '/{recordId}/{versionId}')
     .replace('{environment}', env.environment)
     .replace('{recordId}', String(recordId))
     .replace('{versionId}', String(versionId));
@@ -55,7 +60,7 @@ export function recordPath(recordId: number | string, versionId: number | string
  */
 export function authParam(token: string, featureFlags: Record<string, boolean> = {}): string {
   const payload = {
-    env: process.env.E2E_UI_ENV ?? 'REMOTE', // PLACEHOLDER UI env-map key
+    env: process.env.E2E_UI_ENV || 'REMOTE', // PLACEHOLDER UI env-map key (empty string falls back like unset — see uiUrl())
     login: env.user,
     password: env.password,
     environment: env.environment,

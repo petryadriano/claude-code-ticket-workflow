@@ -19,8 +19,9 @@ flowchart LR
     J([📋 tracker card]) --> U{understand}
     U -->|✋ confirm| P[plan]
     P -->|✋ approve| I["implement<br/>+ specs"]
-    I --> V["verify<br/>(specs → evidence)"]
-    V -->|✋ evidence approved| PU[push]
+    I --> RP["review push<br/>(diff opened, no MR)"]
+    RP -->|✋ code reviewed| V["verify<br/>(specs → evidence)"]
+    V -->|✋ evidence approved| PU[MR handover]
     PU --> MR([🔀 MR ready<br/>to open])
     U -->|✋ Spike| SR[research]
     SR -->|✋ approve| PUB(["📝 researched<br/>proposal"])
@@ -29,7 +30,9 @@ flowchart LR
     class PUB done;
 ```
 
-One command — **`/complete-ticket PROJ-123`** — runs the whole sequence, pausing at a ✋ gate before every step so you stay in control: you confirm the understanding, approve the plan, and review the implementation. Alongside the code it authors the **verification** — automated end-to-end **specs** for everything an assertion can reach, a short **manual guide** for the rest, and a **coverage matrix** so one passing case is never mistaken for full coverage. The **verify** step then runs the specs against a locally-running stack and produces an **evidence pack** (report + replayable traces + a per-AC verdict); you review that evidence (and run any manual items), and only your **"evidence reviewed and approved"** lets the push run. Stories, defects and tasks take the implement-to-MR path; **spikes** branch into research and produce a **researched proposal** — ready to ship as a tracker comment, a wiki page, or a set of drafted child tickets. No code, no MR.
+One command — **`/complete-ticket PROJ-123`** — runs the whole sequence, pausing at a ✋ gate before every step so you stay in control: you confirm the understanding, approve the plan, **review the pushed diffs before any expensive verification runs** (design/pattern feedback is cheapest here — requested changes loop as amend + re-push), and finally review the evidence. Alongside the code it authors the **verification** — automated end-to-end **specs** for everything an assertion can reach, a short **manual guide** for the rest, and a **coverage matrix** so one passing case is never mistaken for full coverage. **verify-ticket** then runs the specs once, on the review-aligned final code, against a locally-running stack, and produces an **evidence pack** (report + replayable traces + a per-AC verdict); you review that evidence (and run any manual items), and only your **"evidence reviewed and approved"** hands over the MR-creation links — you create the MRs. Stories, defects and tasks take this path; **spikes** branch into research and produce a **researched proposal** — ready to ship as a tracker comment, a wiki page, or a set of drafted child tickets. No code, no MR.
+
+Re-run `/complete-ticket` any time — including on an already-shipped ticket — and it checks the tracker for you before doing anything: unread feedback (a QA bounce, a reviewer's changes, added scope) re-enters as a scoped **increment** (only the delta is re-planned/re-verified; everything already covered is reused), while a ticket with nothing new just resumes where it left off.
 
 ## 🧱 Two layers: a domain flow on a discipline substrate
 
@@ -73,7 +76,7 @@ The flow drafts and checks — it doesn't own the result, **you do**. Skip the r
 
 - Nothing saved until you confirm the understanding it captured.
 - No code until you approve the plan.
-- No commit or push until you review the verification evidence and say *"evidence reviewed and approved."* — and it never opens the MR for you; it hands you the URL.
+- No verification until you review the pushed diffs and say *"code reviewed"*; no MR handover until you then review the verification evidence and say *"evidence reviewed and approved."* — and it never creates the MR for you; it hands you the URL.
 - Nothing written to the tracker without explicit, per-item confirmation.
 - On an open MR, `/address-review` gates before touching code, before committing, and again before the force-push.
 - `/sync-repos` auto-stashes your WIP and restores it afterward. It won't silently discard your changes.
@@ -95,8 +98,10 @@ flowchart LR
 
 - **`/review <MR url>`** — reviews any MR against its tracker ACs and your team conventions, with an AC-coverage table that shows exactly what's missing.
 - **`/address-review`** — reads reviewer comments, makes the fixes, and either adds a second commit or squashes them into the original — your call.
-- **`/start-stack`** — brings the app up locally so verification has something real to run against, pointing the UI at your *local* build (a change verified against a deployed backend proves nothing).
+- **`/start-stack`** — the canonical local bring-up: one command brings up the right scenario for the change under test (backend/frontend/view/admin, Docker or local processes) pointing the UI at your *local* build (a change verified against a deployed backend proves nothing), with `--status`/`--restart`/`--down` lifecycle controls and an **idle watchdog** that stops services on its own after a period of inactivity.
+- **QA-suite reuse** — before authoring a new UI spec, verification searches your existing QA regression suite for a scenario that already covers the AC and reuses it against the local stack instead of duplicating it.
 - **`/sync-repos`** — syncs all your repos to their default branch in one shot.
+- **Fast pass (opt-in)** — for a mechanical change you accept at the understanding gate, the code-review and evidence gates merge into a single combined approval; every other gate still fires.
 - **Survives `/compact`** — decisions are journaled to disk as they happen, so a long ticket never loses the plot.
 
 15 skills in all (plus the one-shot `/setup` that provisions everything) — including `understand-ticket`, `plan-ticket`, `implement-ticket`, `verify-ticket`, `push-ticket`, `spike-ticket`, `start-stack`, `new-branch`, and `prepare-mr`.
@@ -105,7 +110,7 @@ flowchart LR
 
 ## 🛠️ How it's set up
 
-The workflow lives in one version-controlled repo, shared across a developer's parallel workspaces: the skills and scripts are linked (junction on Windows, symlink on macOS/Linux) into each workspace's `.claude/`, so a single pull updates everyone. A one-shot `/setup` skill provisions the workspaces, links the skills, writes each workspace's `CLAUDE.md`, drops in a settings baseline (which enables the Superpowers substrate), checks the substrate is installed, and clones the repos.
+The workflow lives in one version-controlled repo, shared across a developer's parallel workspaces: the skills and scripts are linked (junction on Windows, symlink on macOS/Linux) into each workspace's `.claude/`, so a single pull updates everyone. A one-shot `/setup` skill provisions the workspaces, links the skills, writes each workspace's `CLAUDE.md`, drops in a settings baseline (which enables the Superpowers substrate), installs the substrate for you (falling back to a one-time manual command if it can't), and clones the repos.
 
 - **[docs/onboarding.md](docs/onboarding.md)** — how the workspace is provisioned and kept current.
 - **[docs/ticket-workflow.md](docs/ticket-workflow.md)** — how the flow works, implementation *and* spike lifecycles, the engineering substrate, the verification evidence flow, the gates, and the state/journal model.

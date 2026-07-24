@@ -11,6 +11,7 @@ allowed-tools:
   - Glob
   - Grep
   - Agent
+  - Skill
   - EnterPlanMode
   - ExitPlanMode
 ---
@@ -23,20 +24,12 @@ Extract the ticket ID from `$ticket` (strip URL if needed).
 
 State file: `$WORKSPACE_ROOT/.claude/tickets/<ticket>.json`
 
-> **Persist this file via the helper — never the Write/Edit tool.** Write the **full** JSON
-> document to a temp file with the Write tool (a NON-dot path, e.g. `$WORKSPACE_ROOT/<ticket>.state.json`
-> — the Write tool does not descend into `.claude/`), then hand that path to the helper, which
-> validates the JSON, stamps `saved_at`, writes `<ticket>.json` atomically, and deletes the temp:
->
->     bash "$WORKSPACE_ROOT/.claude/scripts/save-state.sh" <ticket> "$WORKSPACE_ROOT/<ticket>.state.json"
->
-> This is a **plain `bash … args` command**, so the pre-approved `Bash(bash *)` grant auto-approves
-> it with no prompt. **Do not** feed the JSON via a heredoc (`<<'JSON'`), a `<` redirect, or `&&`
-> chaining — those make the command multi-line/compound, which Claude Code's allow-list cannot
-> statically approve, so it prompts every time. **Do not** use the Write/Edit tool directly on
-> `.claude/tickets/*.json` either (its dot-dir path prompts on Windows). To change one field, read
-> `<ticket>.json` (Read tool), build the full merged object, write it to the temp file, then call
-> the helper with that path.
+> **Persist this file via the helper — never the Write/Edit tool.** Write the full JSON to a temp
+> non-dot path (`$WORKSPACE_ROOT/<ticket>.state.json`, Write tool), then run the plain command
+> `bash "$WORKSPACE_ROOT/.claude/scripts/save-state.sh" <ticket> "$WORKSPACE_ROOT/<ticket>.state.json"` —
+> it validates, stamps `saved_at`, writes atomically, deletes the temp, and is auto-approved.
+> No heredocs / `<` redirects / `&&` chains, and never Write/Edit `.claude/tickets/*.json`
+> directly — both re-introduce the approval prompt (full rationale: complete-ticket conventions).
 
 ## Required disciplines (Superpowers substrate)
 
@@ -74,7 +67,9 @@ Read `$WORKSPACE_ROOT/.claude/tickets/<ticket>.json`.
 
 If the file does not exist → stop: _"No understanding found for <ticket>. Run /understand-ticket <ticket> first."_
 
-If `phase` is not `understood` → stop: _"State is '<phase>' — expected 'understood'. Check the state file or re-run /understand-ticket."_
+If `phase` is not `understood`: a **scope-change re-plan** (complete-ticket routes those here from `planned`/`implemented`/`shipped`, with the user's agreement to re-gate) continues as a **DELTA re-plan** — the existing plan is the baseline, plan only the delta, and preserve the done-ledger blocks (`implementation`/`verification`/`review_push` handling stays with implement-ticket) on save. Any other case → stop: _"State is '<phase>' — expected 'understood'. Check the state file or re-run /understand-ticket."_
+
+If `is_spike == true` → stop: _"<ticket> is a Spike — its deliverable is a proposal, not a code plan. Run /spike-ticket <ticket> instead."_ (spike-ticket already guards the reverse direction; this closes the gap in the other one.)
 
 Load into context: title, goal, ACs (all of them), labels, epic constraints, dependencies (what was built), proposed repos, comments, attachments.
 
@@ -82,20 +77,26 @@ Load into context: title, goal, ACs (all of them), labels, epic constraints, dep
 
 ---
 
-> **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
-
 ## Step 2 — Sync repos
 
 > **Flow checkpoint:** `bash "$WORKSPACE_ROOT/.claude/scripts/set-flow.sh" <ticket> plan-ticket 2 syncing_repos`
+
+> **Fast pass exception:** if `state.fast_pass == true`, scope the sync to the single touched repo
+> (`sync-repos.sh --repos "<repo>"`) — a mechanical change needs no cross-repo exploration, and a full
+> sync is exactly what drags unrelated repos' state into a trivial fix. See
+> [../complete-ticket/fast-pass.md](../complete-ticket/fast-pass.md). Full-flow (non-fast) behavior is
+> the all-repos sync described next.
 
 ```bash
 bash "$WORKSPACE_ROOT/.claude/scripts/sync-repos.sh"   # no --repos — sync ALL repos
 ```
 
-Sync **everything**, not just `proposed_repos`: Step 3 explores **across** repos — producer contracts, shared-submodule models, precedents in sibling services — and a stale side repo yields stale conclusions (a confidently wrong plan the AC gate can't catch, because the user reviews the same stale evidence). All repos are already cloned, so a full sync is a parallel fetch + fast-forward pulls — a minute or two, once per ticket, at the point where freshness matters most. The shared submodule syncs automatically under its parent repos (read shared models via `<parent-repo>/<shared-submodule>/…`). Parse results. If any repo fails to sync:
+Sync **everything**, not just `proposed_repos`: Step 3 explores **across** repos — producer contracts, shared-submodule models, precedents in sibling services — and a stale side repo yields stale conclusions (a confidently wrong plan the AC gate can't catch, because the user reviews the same stale evidence). All repos are already cloned, so a full sync is a parallel fetch + fast-forward pulls — a minute or two, once per ticket, at the point where freshness matters most. The shared submodule syncs automatically under its parent repos (read shared models via `<parent-repo>/<shared-submodule>/…`). Parse results and **show the sync-results table — always, not only on failure** (the `sync-repos` skill's format: `| Repo | Status | Branch | Latest commit |` + the one-line summary) — the user must see which branch each repo is on and that latest code was pulled. If any repo fails to sync:
 - List which repos failed and why.
 - If a failed repo is in `proposed_repos` **or owns a contract this ticket consumes**, stop and ask: _"The following repos failed to sync: <list>. Is it safe to continue without them, or should we resolve this first?"_ Wait for the answer.
 - A failed **side** repo (not in the plan, no consumed contract) is noted as stale-but-skipped — continue, but flag it if Step 3 ends up reading precedents from it.
+
+**Re-plan on an in-flight ticket (a `review_push`/pushed branch exists):** the sync moves those repos to their default branch — after it completes, **check the ticket's branch back out in each repo that carries it** before any further work; otherwise later edits land on the wrong branch as untracked files (observed in practice: a mid-re-plan edit had to be recovered from git objects).
 
 **After all repos sync successfully → go directly to Step 3. Do not ask the user anything.**
 
@@ -113,9 +114,9 @@ The generic plan-construction discipline that exploration feeds — map the file
 
 The contract-verification ledger is the instance of **REQUIRED: superpowers:verification-before-completion** — bind every consumed/produced contract to real code now, and never assert a shape from the tracker/wiki description. The ledger is a required plan section (Step 7) and a gate blocker (Step 7 gate).
 
----
+**NEVER assume — and a sub-agent digest is NOT the source.** The same evidence bar applies to Explore/spike digests: any agent claim the plan's DESIGN rests on (which surface/repo serves a feature, which method computes a value, "approach X works") is an **assumption until you spot-Read its file:line evidence yourself** — an unverified digest in the plan is how an approved plan ships a defect (observed in practice: an unverified approach from one unchecked spike digest was approved, then collapsed at implement as "doesn't work as written"). Two contradictory digests on one question → stop dispatching and Read the decisive source yourself.
 
-> **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
+---
 
 ## Step 4 — Security and authorization design
 
@@ -135,7 +136,9 @@ Record the authorization approach in the plan. If the answer to any item above i
 Before writing the plan, ask:
 - **Is the change even NECESSARY — and where does the behavior actually run?** Trace the runtime data-flow that produces the target behavior end to end (read the read-time / client / async layers, not just the persistence layer you intend to edit). If another layer already produces the result, the change is **redundant — do not plan it**; a change is justified only if the behavior would be wrong or absent without it. (This flow once planned + implemented an entire ticket that a read-time + save path already delivered — caught only at verify, after a wasted implementation. Confirm necessity HERE, before any code is written; `verify-ticket`'s negative-control discipline is the verification-time backstop for the same trap.)
 - Is there existing code that already does part of this? Can it be reused or extended?
-- Is the simplest approach sufficient, or does complexity add real value?
+- **Compat/transition surfaces need EVIDENCE of live traffic, never assumption.** Keeping an old route/flag/shim "for safety" is itself a change to justify: verify from the ticket/user that something deployed actually depends on it (observed in practice: an old callback route was kept for in-flight traffic that could not exist — the feature wasn't in prod — and had to be removed in review).
+- **Scope completeness — does the fix cover the ticket's whole stated category?** When the ticket names a GENERAL category ("mix custom fields", "all X") but the fix targets one INSTANCE, prove with data/code that the instance is the COMPLETE set (no other member exists or can occur through the same user path) and record the proof in the plan. Don't assert "X is the only one" — verify it against the catalog/enum/schema that would list others.
+- Is the simplest approach sufficient, or does complexity add real value? **Simplicity is measured in the DESIGN, not the process:** put each element in its semantically correct home (a DTO field on the DTO — even when that home is the shared submodule), and present that as the primary option; a cross-repo process cost (the shared submodule's own MR + pointer bump, two-stage merge) is a fact to **disclose at the gate, never a reason to silently steer to a workaround** (a subclass, a raw-JSON peek). Observed rationalization: "avoid touching the shared submodule" — the proper-home option had to be extracted by the user across three review rounds, after the workaround was built twice.
 - Is the design testable — are dependencies injected and mockable without hitting real infrastructure?
 - Does any AC require cross-repo coordination? If so, define the exact contract now (DTO shape, endpoint signature, or message schema) — do not leave it implicit.
 - Are there edge cases in the ACs the obvious approach would miss?
@@ -149,7 +152,7 @@ When fixing a regression, validate the proposed behavior against the working ref
 - If reusing an existing construct, note it explicitly: _"UAT handled this via X — reusing X to match."_
 - If proposing new behavior that differs from UAT, flag it explicitly and confirm with the user before proceeding
 
-For any non-trivial architectural decision, explore the design with the user before committing it to the plan — **REQUIRED: superpowers:brainstorming**: explore intent, present **2 approaches with tradeoffs**, lead with your recommendation, and get approval before settling. Required for: new endpoints, data model changes, cross-repo contracts, caching, async messaging. (This is the design-exploration loop only — the plan itself is still gated AC-by-AC at Step 7, not by brainstorming's spec gate.)
+For any non-trivial architectural decision, explore the design with the user before committing it to the plan — **REQUIRED: superpowers:brainstorming**: explore intent, present **2–3 approaches with tradeoffs**, lead with your recommendation, and get approval before settling. Required for: new endpoints, data model changes, cross-repo contracts, caching, async messaging. (This is the design-exploration loop only — the plan itself is still gated AC-by-AC at Step 7, not by brainstorming's spec gate.)
 
 > **Journal:** When a decision is settled (here, or a divergence flagged against the ticket/UAT reference above), record the choice *and the why* — not just what was picked. The reasoning is what lets a post-compaction resume avoid relitigating or contradicting it.
 > ```bash
@@ -162,13 +165,11 @@ For any non-trivial architectural decision, explore the design with the user bef
 
 ---
 
-> **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
-
 ## Step 6 — Determine branch name
 
 All repos use the **same** branch name and commit message:
 
-- Feature: `feature/PROJ-XXX_Verb_Short_Title` — verb **must** be exactly one of: `Implement`, `Add`, `Update`, `Refactor`, `Remove`, `Migrate`, `Enable`, `Disable`, `Expose`, `Extract`, `Rename`, `Move`, `Replace`. Default: `Implement` for new functionality, `Update` for changes. **Do NOT use any verb outside this list.** If the ticket title uses a word like "Instrument", "Wire up", "Document", or "Hook up", map it to the nearest approved verb (usually `Implement` or `Add`). This list is enforced by `prepare-mr.sh`; a mismatch at push time requires a branch rename, commit amend, and force push.
+- Feature: `feature/PROJ-XXX_Verb_Short_Title` — verb **must** be exactly one of: `Implement`, `Add`, `Update`, `Refactor`, `Remove`, `Migrate`, `Enable`, `Disable`, `Expose`, `Extract`, `Rename`, `Move`, `Replace`. Default: `Implement` for new functionality, `Update` for changes. **Do NOT use any verb outside this list.** If the ticket title uses a word like "Instrument", "Wire up", "Document", or "Hook up", map it to the nearest approved verb (usually `Implement` or `Add`). This list is code-enforced by `prepare-mr.sh`'s `FEATURE_VERBS` (this doc restates it for convenience, but that script is the single authority — restated copies here and in push-ticket/new-branch are self-correcting on drift: a stale copy is caught and rejected at push time, not silently allowed through) — a mismatch requires a branch rename, commit amend, and force push.
 - Bugfix: `bugfix/PROJ-XXX_Fix_Short_Title` — always `Fix`
 - Commit: branch suffix with underscores → spaces, e.g. `PROJ-XXX Implement Short Title`
 - First word after ticket number must be capitalised. Single line — no body.
@@ -211,6 +212,13 @@ If no deps have active branches → `mr_target_branch` is `null` (normal MR to d
 ## Step 7 — Enter plan mode
 
 > **Flow checkpoint:** `bash "$WORKSPACE_ROOT/.claude/scripts/set-flow.sh" <ticket> plan-ticket 7 in_plan_mode`
+
+> **Fast pass:** if `state.fast_pass == true` AND exploration confirms the change is still mechanical,
+> **skip `EnterPlanMode`** — present an inline ≤5-line plan (what moves/changes, branch, MR target,
+> delta AC coverage) and take the AC sign-off inline, then save (Step 8). If exploration reveals the
+> change is NOT mechanical after all, **revoke** the fast pass (`fast_pass: false`, tell the user), and
+> fall through to the full plan-mode flow below. See
+> [../complete-ticket/fast-pass.md](../complete-ticket/fast-pass.md).
 
 Call `EnterPlanMode` now. The full session context is already loaded — tracker ticket, ACs, clarity-check answers, codebase exploration, security/auth design decisions from Step 4, and efficiency decisions from Step 5. Use all of it to write a rich, detailed implementation plan.
 
@@ -256,10 +264,11 @@ Call `EnterPlanMode` now. The full session context is already loaded — tracker
 **Required sections at the end of the plan:**
 
 - **AC coverage** — every AC from the state file mapped to the exact file(s) + change that satisfy it, each with a status marker: `[covered]`, `[partial]`, or `[not covered]`. This is the section the user signs off **AC-by-AC** at the gate below, so make each AC's coverage concrete and checkable. Text markers only — no emoji (renders as `?` in some terminals).
-- **Impact map** — for each file the plan modifies, list its **consumers** (one grep: who imports/renders/calls it), and mark every consumer site `affected & handled` / `affected & out of scope (why)` / `not affected (why)`. Planning is goal-directed ("where does the change go?") and silently skips the consequence question ("who else uses this?") — this section forces it. The classic miss: a visible element added to a **shared component** with its behavior wired in only **one** of N render sites → a dead control on the other N−1 (caught in review, not by the AC gate, because no AC mentions those surfaces).
+- **Impact map** — for each file the plan modifies, list its **consumers** (one grep: who imports/renders/calls it), and mark every consumer site `affected & handled` / `affected & out of scope (why)` / `not affected (why)`. Planning is goal-directed ("where does the change go?") and silently skips the consequence question ("who else uses this?") — this section forces it. The classic miss: a visible element added to a **shared component** with its behavior wired in only **one** of N render sites → a dead control on the other N−1 (caught in review, not by the AC gate, because no AC mentions those surfaces). **Existing tests count as consumers:** when the change alters behaviour (visibility, precedence, ordering, format, a returned value), enumerate the existing tests that assert the OLD behaviour — grep the changed repo's suites — and mark each `update as part of this ticket`. A behaviour-changing plan with no existing-test entry is an **incomplete impact map** (a blocker below), and is exactly how a fix breaks a test in a folder nobody opened.
 - **Authorization approach** — role/policy required, data restriction, object-level ownership check, input validation (from Step 4); or "no new endpoints" for DB-only changes
 - **Cross-repo contracts** — exact DTO shape, endpoint signature, or async message schema (only if applicable; from Step 5)
-- **Consumed-contract verification** — the Step 3 ledger: one line per contract this ticket consumes (endpoint, request/response DTO, message, enum), each marked `verified @ <repo>/<path>[@branch]` or `documented-only, code unread — <why>`. Every consumed contract must appear, bound to the producer's **real code**, not the tracker/wiki description. Include the reverse entries too: `produced-for <consumer> — verified @ <path>@<branch>` for every contract a named in-flight consumer will bind to (or the explicit agreed-contract note when the consumer is a negotiable draft).
+- **Consumed-contract verification** — the Step 3 ledger: one line per contract this ticket consumes (endpoint, request/response DTO, message, enum), each marked `verified @ <repo>/<path>[@branch]` or `documented-only, code unread — <why>`. Every consumed contract must appear, bound to the producer's **real code**, not the tracker/wiki description. For any contract a CLIENT-SIDE design depends on, the entry must additionally name the actual fields confirmed present, per codebase-exploration.md's ledger-format rule — a bare path is not sufficient. Include the reverse entries too: `produced-for <consumer> — verified @ <path>@<branch>` for every contract a named in-flight consumer will bind to (or the explicit agreed-contract note when the consumer is a negotiable draft).
+- **Dependent-condition verification** — one line for every new field/condition whose visibility or behavior depends on another field's value (see codebase-exploration.md): `<new condition> depends on <parent field> — parent's gate verified @ <repo>/<path> — inherited conditions: <list, or "none — parent has no extra gate"> — decision: <inherited / intentionally not inherited (confirmed with user) / N/A>`. Bind to the parent field's **real** gating code, never the ticket's paraphrase of it.
 - **Dependency integration** — which interface/file from each done dependency, and exactly what to call and when
 - **Observability** — what to log, at what level, in which file, and why (from Step 5)
 - **Potential failure modes** — runtime, rollout, rollback, load, race condition risks (from Step 5)
@@ -289,7 +298,8 @@ point to catch a wrong approach.
 Gate rules:
 - **An incomplete Impact map is a blocker.** Every modified file must have its consumers enumerated, and a shared component gaining UI whose handler/data is wired in only some render sites is a blocker until each remaining site is explicitly handled or the element is hidden there.
 - **Any `[partial]` or `[not covered]` AC is a blocker.** Resolve it by revising the plan to cover it — or, only if the user **explicitly** says it's out of scope for this ticket, record it in `plan.acs_out_of_scope` (Step 8) and journal it: `bash "$WORKSPACE_ROOT/.claude/scripts/append-journal.sh" <ticket> DECISION "AC <n> out of scope — <reason>"`. Never silently drop an AC.
-- **Any consumed contract not verified against producer code is a blocker.** Every entry in the Consumed-contract verification ledger must be `verified @ <path>` — or `documented-only` *with a concrete reason the code couldn't be read*. A contract whose shape was taken from the tracker/wiki description without opening the producer code (or deferred to "implement time") blocks the gate: read it now. Casing, enum serialization, required params, and object-vs-scalar shape all count.
+- **Any consumed contract not verified against producer code is a blocker.** Every entry in the Consumed-contract verification ledger must be `verified @ <path>` — or `documented-only` *with a concrete reason the code couldn't be read*. Description-derived or "verify at implement time" shapes block the gate — read the code now (full rule: codebase-exploration.md).
+- **Any dependent condition with no Dependent-condition verification entry is a blocker** — same evidence bar as the contract ledger above; the rule and its rationale live in codebase-exploration.md ("When a new field/condition depends on another field's value").
 - **Do not accept a bare "approve" / "ok" / "looks good" while a blocker AC is open** — re-point the user at the specific AC(s) and ask again.
 - If the user flags an AC (wrong/thin/miscovered), re-enter plan mode, revise, re-present the coverage, and ask again. Repeat until every AC is confirmed or explicitly accepted out of scope.
 - Keep it **proportional** — a coverage check, not a signature ritual. A two-AC ticket is two quick lines; the point is that the user *looks at each AC's coverage*, not that they retype the same word.
@@ -297,8 +307,6 @@ Gate rules:
 Only once every AC is confirmed (or explicitly accepted out of scope) is the plan approved → proceed to Step 8.
 
 ---
-
-> **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
 
 ## Step 8 — Save plan to state file
 

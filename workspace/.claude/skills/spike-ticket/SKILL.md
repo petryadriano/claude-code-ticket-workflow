@@ -12,13 +12,14 @@ allowed-tools:
   - Glob
   - Grep
   - Agent
-  - tracker__getIssue
-  - tracker__getIssueRemoteIssueLinks
-  - tracker__searchIssuesUsingJql
-  - tracker__createIssue
-  - tracker__addCommentToIssue
-  - tracker__editIssue
-  - tracker__createIssueLink
+  - Skill
+  - mcp__tracker__get_issue
+  - mcp__tracker__get_issue_remote_links
+  - mcp__tracker__search_issues
+  - mcp__tracker__create_issue
+  - mcp__tracker__add_comment_to_issue
+  - mcp__tracker__edit_issue
+  - mcp__tracker__create_issue_link
 ---
 
 > **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
@@ -29,20 +30,12 @@ Extract the ticket ID from `$ticket` (strip URL if needed).
 
 State file: `$WORKSPACE_ROOT/.claude/tickets/<ticket>.json`
 
-> **Persist this file via the helper — never the Write/Edit tool.** Write the **full** JSON
-> document to a temp file with the Write tool (a NON-dot path, e.g. `$WORKSPACE_ROOT/<ticket>.state.json`
-> — the Write tool does not descend into `.claude/`), then hand that path to the helper, which
-> validates the JSON, stamps `saved_at`, writes `<ticket>.json` atomically, and deletes the temp:
->
->     bash "$WORKSPACE_ROOT/.claude/scripts/save-state.sh" <ticket> "$WORKSPACE_ROOT/<ticket>.state.json"
->
-> This is a **plain `bash … args` command**, so the pre-approved `Bash(bash *)` grant auto-approves
-> it with no prompt. **Do not** feed the JSON via a heredoc (`<<'JSON'`), a `<` redirect, or `&&`
-> chaining — those make the command multi-line/compound, which Claude Code's allow-list cannot
-> statically approve, so it prompts every time. **Do not** use the Write/Edit tool directly on
-> `.claude/tickets/*.json` either (its dot-dir path prompts on Windows). To change one field, read
-> `<ticket>.json` (Read tool), build the full merged object, write it to the temp file, then call
-> the helper with that path.
+> **Persist this file via the helper — never the Write/Edit tool.** Write the full JSON to a temp
+> non-dot path (`$WORKSPACE_ROOT/<ticket>.state.json`, Write tool), then run the plain command
+> `bash "$WORKSPACE_ROOT/.claude/scripts/save-state.sh" <ticket> "$WORKSPACE_ROOT/<ticket>.state.json"` —
+> it validates, stamps `saved_at`, writes atomically, deletes the temp, and is auto-approved.
+> No heredocs / `<` redirects / `&&` chains, and never Write/Edit `.claude/tickets/*.json`
+> directly — both re-introduce the approval prompt (full rationale: complete-ticket conventions).
 
 > **Journal in the moment.** Append a dense one-line entry via `append-journal.sh` the instant a real decision (with *why*), a dead-end, a clarifying answer, or a constraint occurs. Spikes journal heavily — every "already mapped point" is a decision worth recording. See the journal note in `complete-ticket`.
 
@@ -76,12 +69,10 @@ Grep/Glob/Read-not-raw-shell rule (and its subagent variant), and the attachment
 
 This rule overrides everything else in this skill:
 
-- Phase B (Publish) **never** calls a tracker write tool (`createIssue`, `addCommentToIssue`, `editIssue`, `createIssueLink`, …) without an explicit "yes" from the user for that **specific item**.
+- Phase B (Publish) **never** calls a tracker write tool (`create_issue`, `add_comment_to_issue`, `edit_issue`, `create_issue_link`, …) without an explicit "yes" from the user for that **specific item**.
 - Always show the **full content** that would be written, and the **exact MCP call** with all parameters, **before** asking.
 - A general "go ahead" or "ok" approves only the most recently shown item — never the rest. Each item needs its own yes.
 - Default offering is "paste it yourself"; auto-create via MCP is an opt-in alternative, not the default.
-
-See [[no-auto-publish]] in memory.
 
 ---
 
@@ -295,7 +286,7 @@ For each item to publish (the comment, then each child story, in order):
 1. Show the **full content** for this single item again (already shown in Step 7, repeat for clarity).
 2. Show the **exact MCP call** with all parameters, formatted like:
    ```
-   Call: tracker__createIssue
+   Call: mcp__tracker__create_issue
      instance:      "your-instance"
      projectKey:    "PROJ"
      issuetype:     "Story"

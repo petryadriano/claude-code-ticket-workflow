@@ -43,6 +43,7 @@ fi
 
 # Snapshot protected files before any git operation — restored unconditionally at exit
 protected_tmp=$(mktemp -d)
+[ -d "$protected_tmp" ] || { echo "ERROR|failed to create temp dir for protected-file snapshot"; exit 1; }
 save_protected "$path" "$protected_tmp"
 
 # ensure base is up to date
@@ -69,7 +70,10 @@ $stashed && git -C "$path" stash pop -q 2>/dev/null
 # check branch doesn't already exist
 git -C "$path" branch --list "$BRANCH" | grep -q . \
   && { restore_protected "$path" "$protected_tmp"; echo "ERROR|branch $BRANCH already exists locally"; exit 1; }
-git -C "$path" branch -r 2>/dev/null | grep -q "origin/$BRANCH" \
+# Exact ref check, not a substring grep — `branch -r | grep -q "origin/$BRANCH"` also matched any
+# LONGER remote branch sharing the prefix (origin/feature/PROJ-1_Fix_typo falsely blocked creating
+# feature/PROJ-1_Fix). Same freshness (local remote-tracking refs), exact semantics.
+git -C "$path" show-ref --verify --quiet "refs/remotes/origin/$BRANCH" \
   && { restore_protected "$path" "$protected_tmp"; echo "ERROR|branch $BRANCH already exists on remote"; exit 1; }
 
 git -C "$path" checkout -b "$BRANCH" -q 2>/dev/null \

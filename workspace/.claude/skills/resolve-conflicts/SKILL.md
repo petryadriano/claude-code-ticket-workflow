@@ -9,6 +9,7 @@ allowed-tools:
   - Read
   - Edit
   - Write
+  - Skill
   - the Git host's MCP get-merge-request tool
 ---
 
@@ -30,7 +31,7 @@ Superpowers skills; load and follow each at the point marked below:
 
 Scripts: `$WORKSPACE_ROOT/.claude/scripts/`
 
-**Submodule note:** the shared submodule is not a top-level repo — it lives at `$WORKSPACE_ROOT/api/Shared/`. The `rebase-branch.sh` script handles this automatically when `--repo Shared` is passed (no `--path` needed). If a different nested path is ever needed, pass `--path <abs-path>`.
+**Submodule note:** the shared submodule is not a top-level repo — it lives at `$WORKSPACE_ROOT/api/shared/`. The `rebase-branch.sh` script handles this automatically when `--repo shared` is passed (no `--path` needed). If a different nested path is ever needed, pass `--path <abs-path>`.
 
 ---
 
@@ -44,16 +45,16 @@ Extract the project path and MR IID, then call the Git host's MCP get-merge-requ
 
 | Git host project | Local repo |
 |---|---|
-| `org/web/shared` | `Shared` |
-| `org/web/api` | `api` |
-| `org/web/web` | `web` |
-| `org/web/auth` | `auth` |
-| others | strip `org/web/` prefix, match by name |
+| `org/shared` | `shared` |
+| `org/api` | `api` |
+| `org/web` | `web` |
+| `org/auth` | `auth` |
+| others | strip the `org/` prefix, match by name |
 
 **If `$ticket` is a plain tracker ID:**
 
 1. Normalise to `PROJ-XXX` uppercase.
-2. Try to load `$WORKSPACE_ROOT/.claude/tickets/<ticket>.json`. If it exists and `plan.branch` + `plan.repos` are set → use them.
+2. Try to load `$WORKSPACE_ROOT/.claude/tickets/<ticket>.json`. If it exists and `plan.branch` + `plan.repos` are set → use them (per repo, prefer `plan.branches[repo]` over `plan.branch` when the map exists — same resolution as push-ticket).
 3. Otherwise: `bash "$WORKSPACE_ROOT/.claude/scripts/detect-wip.sh"` — filter `BRANCH|repo|branch|ticket` lines to those matching the ticket. If none found, ask the user which repo(s) to rebase.
 
 **If `$ticket` was omitted:**
@@ -63,23 +64,27 @@ Run `detect-wip.sh` and infer the ticket from currently checked-out branches. If
 After this step you must have:
 - `ticket` — e.g. `PROJ-123`
 - `branch` — e.g. `feature/PROJ-123_Implement_X`
-- `target` — e.g. `develop`
+- `target` — from the MR URL when given; else `plan.mr_target_branch` if set; else omit `--target` and let `rebase-branch.sh` resolve the repo's default base branch (a fixed branch, e.g. `develop`, or the highest versioned `develop_X.YY` — see `lib-branches.sh`)
 - `repos` — list of repo names, e.g. `["api", "database"]`
-- `paths` — resolved absolute path per repo (e.g. `Shared` → `$WORKSPACE_ROOT/api/Shared`, all others → `$WORKSPACE_ROOT/<repo>`)
+- `paths` — resolved absolute path per repo (e.g. `shared` → `$WORKSPACE_ROOT/api/shared`, all others → `$WORKSPACE_ROOT/<repo>`)
 
 ---
 
 
 ## Step 2 — Pre-rebase safety snapshot
 
-**Shared submodule (api repo only):** Before anything else, ensure the shared submodule is on `develop` HEAD — this is the correct local dev state and prevents stale-submodule compile errors:
+**Capture the baseline BEFORE touching the shared submodule — order matters.** If the "freshen the
+shared submodule to develop" step below ran first, and `shared` is itself one of this ticket's
+`repos` (it carries its own commits, not just a dependency freshen), the baseline snapshot would be
+taken with `HEAD == develop` — zero commits ahead of itself — instead of the feature branch's real
+ahead-count. Step 4a's dropped-commit check compares the POST-rebase count against this baseline; a
+falsely-zero baseline means that check can never fire for the shared submodule, the one submodule
+this skill calls out for special handling. Do the snapshot for every repo in `repos` (the shared
+submodule included, on whatever branch it is currently checked out to) FIRST, then freshen it, never
+the reverse.
 
-```bash
-git -C "$WORKSPACE_ROOT/api/Shared" checkout develop -q
-git -C "$WORKSPACE_ROOT/api/Shared" pull origin develop -q
-```
-
-Before touching any repo, check for an interrupted rebase and capture a baseline. Run per repo:
+Before touching any repo, check for an interrupted rebase and capture a baseline. Run per repo
+(including the shared submodule, if it is in this ticket's `repos`):
 
 ```bash
 # 1. Fail fast if a rebase is already in progress
@@ -91,9 +96,29 @@ fi
 git -C "<path>" fetch origin <target>
 
 # 3. Snapshot the branch commit list (stable titles survive a clean rebase)
-git -C "<path>" log --oneline origin/<target>..HEAD 2>/dev/null || \
-  git -C "<path>" log --oneline HEAD~20..HEAD
+git -C "<path>" log --oneline origin/<target>..HEAD
 ```
+
+Since Step 2 just fetched `origin/<target>`, this should always succeed. **If it fails anyway, do not
+substitute an arbitrary window (e.g. `HEAD~20..HEAD`)** — that silently swaps in a baseline that has
+no real relationship to how far ahead this branch actually is, directly corrupting the input to Step
+4a's dropped-commit safety check (the same failure class the shared-submodule-ordering fix closed).
+Stop and tell the user exactly what failed (`<repo>`: cannot establish a pre-rebase baseline —
+<error>) and ask how to proceed, rather than silently degrading a safety check that exists
+specifically to catch git dropping commits.
+
+**Only after every repo's baseline is captured** — freshen the shared submodule (api repo only, and
+only when `shared` is NOT itself one of this ticket's `repos`; if it is, Step 3's rebase of the shared
+submodule's own feature branch supersedes this — freshening to `develop` first would just be checked
+out over a moment later, and would corrupt the baseline just captured above):
+
+```bash
+git -C "$WORKSPACE_ROOT/api/shared" checkout develop -q
+git -C "$WORKSPACE_ROOT/api/shared" pull origin develop -q
+```
+
+This is the correct local dev state for api repos that depend on the shared submodule but don't
+change it, and prevents stale-submodule compile errors for them.
 
 If `REBASE_IN_PROGRESS`:
 ```
@@ -138,7 +163,7 @@ If the stash pop produces conflicts, stop and tell the user — do not silently 
 Print status as each repo finishes:
 
 ```
-  Shared  → rebased onto develop (1 commit ahead) ✓
+  shared  → rebased onto develop (1 commit ahead) ✓
   api     → up to date
 ```
 
@@ -218,7 +243,15 @@ git -C "<path>" log --oneline origin/<target>..HEAD
 
 Compare against the pre-rebase baseline from Step 2:
 
-- **Fewer commits?** Git silently drops commits whose changes were already fully present in the target (common with dependency branches that were merged before this one). Before accepting it, find *why* each commit dropped — confirm its changes really are already in the target, not lost (**REQUIRED: superpowers:systematic-debugging** — a dropped commit is an unexpected behaviour to root-cause, not to wave through). Then list every dropped commit by title and **require the user to confirm each drop was intentional** before continuing. Never assume a drop is safe.
+- **Fewer commits?** Git silently drops commits whose changes were already fully present in the target (common with dependency branches that were merged before this one). Before accepting it, find *why* each commit dropped — confirm its changes really are already in the target, not lost (**REQUIRED: superpowers:systematic-debugging** — a dropped commit is an unexpected behaviour to root-cause, not to wave through).
+
+  ### 🛑 STOP — list every dropped commit by title and wait for explicit confirmation.
+  Do not continue to Step 4 on your own judgment that a drop "looks safe." Present the dropped
+  commits and stop:
+  _"⚠ `<repo>`: N commit(s) dropped during rebase — `<titles>`. I confirmed their changes are already
+  in `<target>` via `<how>`. Confirm each drop was intentional before I continue, or tell me to stop
+  and investigate further."_
+  Same weight as the Step 3a escalation and the Step 5 push gate — this is not advisory.
 - **Same count or more?** Continue — no code was dropped at the commit level.
 
 > A rebase never increases commit count; if the count went up something unusual happened — stop and investigate.
@@ -228,14 +261,22 @@ Compare against the pre-rebase baseline from Step 2:
 
 ## Step 4 — Build verify
 
-**Submodule sync first (api repo only):** Before building, sync the shared submodule to its `develop` branch HEAD — this is the always-correct local dev state and avoids stale-submodule compile errors:
+**Submodule sync first (api repo only, and only when the shared submodule is NOT itself one of this
+ticket's `repos`):** Before building, sync the shared submodule to its `develop` branch HEAD — this
+is the always-correct local dev state for repos that depend on it but don't change it, and avoids
+stale-submodule compile errors for them:
 
 ```bash
-git -C "$WORKSPACE_ROOT/api/Shared" checkout develop -q 2>/dev/null
-git -C "$WORKSPACE_ROOT/api/Shared" pull origin develop -q 2>/dev/null
+git -C "$WORKSPACE_ROOT/api/shared" checkout develop -q 2>/dev/null
+git -C "$WORKSPACE_ROOT/api/shared" pull origin develop -q 2>/dev/null
 ```
 
-Then build each repo that has a buildable solution/project (`database` and `Shared` have none — skip them automatically). Use a clean (non-incremental) build to bypass the build tool's incremental cache, which can produce false file-lock errors on Windows:
+**If the shared submodule IS one of this ticket's `repos`,** it is already sitting on its
+just-rebased feature branch from Step 3 — checking it out to `develop` here would build every other
+repo against the WRONG version of it (pre-rebase, without this ticket's changes) and produce a
+misleading build-verify result. Leave it as Step 3 left it.
+
+Then build each repo that has a buildable solution/project (`database` and `shared` have none — skip them automatically). Use a clean (non-incremental) build to bypass the build tool's incremental cache, which can produce false file-lock errors on Windows:
 
 ```bash
 proj=$(find "$WORKSPACE_ROOT/<repo>" -maxdepth 1 -name "<solution-glob>" 2>/dev/null | head -1)
@@ -257,7 +298,7 @@ If any build fails with errors in branch-owned files → show the error, do NOT 
 ```
 Rebase complete. Summary:
 
-  Shared  → rebased onto develop (1 commit ahead) ✓ no dropped commits
+  shared  → rebased onto develop (1 commit ahead) ✓ no dropped commits
   api     → up to date
 
 Ready to force-push with --force-with-lease. Reply "push" to continue.
@@ -270,13 +311,28 @@ Wait for explicit "push" from the user. Do not push for any other reply, includi
 
 ## Step 6 — Force push
 
-For each repo that was rebased (not UPTODATE), use its resolved path from Step 1:
+The rebase rewrote the tip, so this is a force-push. Push through `push-branch.sh` (no `--force`
+flag) — the script auto-retries with SAFE `--force-with-lease` on the rejected non-fast-forward,
+rather than a raw `git push`. The flag-free command keeps the push auto-approved (the **gate was the
+explicit "push" reply in Step 5**) instead of triggering a context-free force-push prompt. (A raw
+`git push --force` would still prompt — that backstop is intentional for hand-rolled pushes; here the
+user already approved at the gate.)
+
+For each repo that was rebased (not UPTODATE), pass its resolved path from Step 1 via `--path`:
 
 ```bash
-git -C "<resolved-path>" push --force-with-lease origin <branch>
+bash "$WORKSPACE_ROOT/.claude/scripts/push-branch.sh" --repo <repo> --path "<resolved-path>" --branch <branch>
 ```
 
-Report each result **only after confirming the push actually landed** — read the push output (it reports the updated remote ref) rather than assuming success from a returned command (**REQUIRED: superpowers:verification-before-completion**). On failure, show the error and stop — do not continue to the next repo.
+Report each result **only after confirming the push actually landed** — read the script's
+`OK|…|<repo_url>` line (or `ERROR|…`) rather than assuming success (**REQUIRED:
+superpowers:verification-before-completion**). On an `ERROR|` result, show it and stop — do not
+continue to the next repo. On `OK|`, hand the rebased diff over via push-ticket's **Menu A**
+([../push-ticket/SKILL.md](../push-ticket/SKILL.md), backed by
+[../complete-ticket/review-presentation.md](../complete-ticket/review-presentation.md)) — present the
+menu and wait; the compare URL (`<repo_url>/-/compare/<target_branch>...<url-encoded-branch>`,
+PowerShell `Start-Process '<url>'`) opens only on the option-1 / bare-confirmation reply, **never
+auto-opened**; an inline choice (2/3) shows the DELTA.
 
 ---
 
@@ -285,7 +341,7 @@ Report each result **only after confirming the push actually landed** — read t
 ```
 ✓ PROJ-XXX rebased and pushed.
 
-  Shared  → force-pushed to origin/<branch>
+  shared  → force-pushed to origin/<branch>
   api     → already up to date (no push needed)
 
 MR conflict warnings on the Git host should clear within a few seconds.

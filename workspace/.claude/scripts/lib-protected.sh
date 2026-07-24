@@ -12,7 +12,14 @@
 # Files matching this pattern are personal dev config — never committed, always preserved.
 # Replace these globs with whatever local-only config your stack produces (IDE settings,
 # local run profiles, lockfiles, certs, the .claude/ workspace dir, etc.).
-NOISE_PATTERN="(\.local\.|\.env|\.claude/|certs/|package-lock\.json|\.user)"
+#
+# NOTE: match personal/never-committed files ONLY. A bare dependency-lock filename (e.g.
+# package-lock.json) here would match every NORMALLY-TRACKED file of that kind — including a
+# legitimate in-progress dependency edit (adding a package, bumping a lockfile) — and force-restore
+# over it with no warning on every branch switch/rebase/sync. Prefer narrow, per-environment
+# override patterns (`\.local\.`, `\.env`, `\.user`) over a bare filename that is normally tracked
+# (round-2 audit: a bare lockfile name was originally in this pattern).
+NOISE_PATTERN="(\.local\.|\.env|\.claude/|certs/|\.user)"
 
 # Exclude noise files from the dirty check so they don't trigger a stash.
 is_dirty() {

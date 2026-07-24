@@ -6,6 +6,7 @@ arguments:
     required: false
 allowed-tools:
   - Bash
+  - Skill
 ---
 
 > **$WORKSPACE_ROOT** = parent of `.claude/` = current workspace root (e.g. `C:/source/ws1`, `C:/source/ws2`). All paths below resolve from this root.
