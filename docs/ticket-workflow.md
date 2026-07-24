@@ -295,6 +295,20 @@ specific situation arises. One sanctioned variation: the opt-in **fast pass** (a
 ticket, accepted by you, never automatic — see complete-ticket's `fast-pass.md`) merges the code-review
 and evidence gates into a single combined stop; every other gate below still fires.
 
+> **What's guaranteed vs. best-effort — read this before trusting any single layer.** The
+> enforcement layers are deliberately unequal. The **semantic gates** are guarantees: the push gate
+> reads the ticket's state file and verifies recorded facts (implementation complete, review/evidence
+> approval), and any failed lookup fails **closed** — it prompts, never passes. The **lexical
+> denylist** (dangerous-command detection by inspecting the command string) is best-effort *by
+> construction*: string inspection is defeatable through indirection — `eval`, encoded payloads,
+> nested shells (`bash -c "…"`) — a ceiling the hook names in its own comments. Read the denylist as
+> a seatbelt, not a guarantee. And the hook is a single control plane: if it fails to run, only your
+> `settings.json` rules stand. Two mitigations ship in the template: the irreversible boundary
+> (`git push`, `push-branch.sh`) sits on the settings **ask** list too (a live hook's gate-approved
+> `allow` still bypasses the prompt; a dead hook means you get asked instead of silently allowed),
+> and a **session-start selftest** (`lifecycle-autoapprove.mjs --selftest`) makes a dead or mis-wired
+> hook announce itself instead of degrading silently.
+
 ### Mandatory gates (fire on every run)
 
 | Gate | Where | Rule |
