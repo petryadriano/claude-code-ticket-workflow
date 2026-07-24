@@ -279,7 +279,8 @@ The skills shell out to these rather than embedding long command sequences:
 | `ensure-superpowers.sh` | setup | Make the Superpowers substrate plugin present on the machine (user scope, idempotent). |
 | `ensure-e2e.sh` | implement-ticket, verify-ticket | Provision the e2e verification harness into the workspace on first use. |
 | `lib-protected.sh` | scripts | Shared guard helpers (protected-branch / safety checks). |
-| `update-conversation-title.mjs` | complete-ticket, understand-ticket | Set the Claude Code conversation title to the ticket. |
+| `title-hook.mjs` | (hook — wired by `settings.template.json`, not invoked by skills) | Keeps the conversation title synced to the active ticket by reading the state file on session start and after tool use. |
+| `detect-increment.mjs` | complete-ticket | The mechanical increment detector Step 0 routes on — one deterministic verdict line from state + fresh tracker JSON (+ optional MR notes). |
 
 ---
 
