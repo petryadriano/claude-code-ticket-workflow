@@ -72,7 +72,6 @@
       "PowerShell(Set-Content *)",
       "PowerShell(Out-File *)",
       "PowerShell(Add-Content *)",
-      "PowerShell(Clear-Content *)",
       "PowerShell(Remove-Item *)",
       "PowerShell(curl *)",
       "PowerShell(Invoke-WebRequest *)",
@@ -133,6 +132,9 @@
       "Read(~/AppData/Local/Temp/claude/**)"
     ],
     "ask": [
+      "Bash(git push*)",
+      "PowerShell(git push*)",
+      "Bash(bash *push-branch.sh*)",
       "mcp__git_host__create_merge_request",
       "mcp__tracker__create_issue",
       "mcp__tracker__edit_issue",
@@ -164,6 +166,10 @@
           {
             "type": "command",
             "command": "node \"$CLAUDE_PROJECT_DIR/.claude/scripts/title-hook.mjs\""
+          },
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/scripts/lifecycle-autoapprove.mjs\" --selftest --quiet"
           }
         ]
       }

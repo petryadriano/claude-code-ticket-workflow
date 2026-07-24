@@ -92,6 +92,8 @@ import process from 'process'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
+import { spawnSync } from 'child_process'
+import { fileURLToPath } from 'url'
 
 const READ_TOOLS = new Set(['Read', 'NotebookRead', 'Glob', 'Grep', 'LS'])
 
@@ -236,6 +238,14 @@ function dangerousNonGit (cmd) {
   // Wrapper-prefixed forms (`env dd …`) share the already-accepted lexical ceiling.
   if (/(?:^|[;&|(\n]\s*)(?:dd|mkfs(?:\.\w+)?|fdisk|diskpart)\b(?=\s|$)/i.test(cmd)) { return 'disk tool' }
   if (/>\s*\/dev\/(?:sd|nvme|disk|hd)/i.test(cmd)) { return 'write to raw disk' }
+  // Deletes whose TARGETS never appear in the command string (external-review finding): `find`'s
+  // -delete/-exec rm act on whatever the traversal matches, and `xargs rm` reads its victims from
+  // stdin — neither can be scope-checked the way the `rm` rule above scope-checks its literal
+  // arguments. `truncate` destroys content in place with nothing recognisable to key on but the
+  // command itself. All three ASK.
+  if (/(?:^|[;&|(\n]\s*)find\b[^;&|\n]*\s-(?:delete\b|exec\s+(?:rm|shred)\b)/i.test(cmd)) { return 'find -delete / -exec rm (targets picked by traversal, not visible in the command)' }
+  if (/\bxargs\b[^;&|\n]*\b(?:rm|shred)\b/i.test(cmd)) { return 'xargs rm (delete targets come from stdin, invisible to inspection)' }
+  if (/(?:^|[;&|(\n]\s*)truncate\b/i.test(cmd)) { return 'truncate (in-place data destruction)' }
   if (/(?:>>?|\btee\b|\bsed\s+-i|\brm\b|\bmv\b|\bcp\b)[^\n]*(?:lifecycle-autoapprove|\.claude\/settings)/i.test(cmd)) { return 'modifies the safety config' }
   if (/\(\s*\)\s*\{\s*:\s*\|\s*:/.test(cmd)) { return 'forkbomb' }
   return null
@@ -252,6 +262,10 @@ function dangerousPowerShellNonGit (cmd) {
   if (/\b(?:Invoke-WebRequest|Invoke-RestMethod|curl|iwr|wget)\b[^\n]*\|\s*(?:iex|Invoke-Expression)\b/i.test(cmd)) { return 'pipe remote content to iex' }
   if (/\b(?:iex|Invoke-Expression)\b/i.test(cmd) && /\b(?:WebClient|DownloadString|Invoke-WebRequest|Invoke-RestMethod|wget|curl|iwr)\b/i.test(cmd)) { return 'fileless remote-content execution via iex (no pipe needed to be dangerous)' }
   if (/(?:>>?|Set-Content|Add-Content|Remove-Item|Out-File|Copy-Item|Move-Item|Rename-Item|\bsc\b|\bri\b|\brm\b)[^\n]*(?:lifecycle-autoapprove|\.claude[\\/]settings)/i.test(cmd)) { return 'modifies the safety config' }
+  // PowerShell twins of the Bash invisible-target deletes: a pipeline feeds Remove-Item its
+  // victims (no -Recurse needed to bulk-delete), and Clear-Content is truncate by another name.
+  if (/\b(?:Get-ChildItem|gci|ls|dir)\b[^\n]*\|[^\n]*\b(?:Remove-Item|ri|rd|del|erase|rm)\b/i.test(cmd)) { return 'piped bulk delete (targets are pipeline output, invisible to inspection)' }
+  if (/\bClear-Content\b/i.test(cmd)) { return 'Clear-Content (in-place truncate)' }
   return null
 }
 
@@ -628,4 +642,61 @@ async function main () {
   DEFER()
 }
 
-main().catch(() => process.exit(0))
+// ── Selftest: spawn this file against canned payloads and assert every decision ──
+// WHY: main() swallows every crash into a silent exit-0 (fail-closed for the hook itself), which
+// means a dead or mis-wired hook degrades SILENTLY to settings.json's broad allow rules — the
+// external review's single-control-plane finding. This makes that failure mode visible: /setup
+// and the SessionStart wiring run `--selftest --quiet`, so a session whose gates are down says so
+// out loud instead of auto-approving quietly. Covers the denylist additions AND both sides of the
+// push-gate × fast-pass crossing (the combined "approve to ship" records review_push.approved +
+// implementation.test_approved — the gate must honor exactly that record, nothing less).
+function selftest () {
+  const quiet = process.argv.includes('--quiet')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-selftest-'))
+  fs.mkdirSync(path.join(tmp, '.claude', 'tickets'), { recursive: true })
+  fs.writeFileSync(path.join(tmp, '.claude', 'tickets', 'PROJ-111.json'), JSON.stringify({
+    implementation: { build_passed: true, tests_passed: true, self_review: true, test_approved: true },
+    review_push: { approved: true }
+  }))
+  fs.writeFileSync(path.join(tmp, '.claude', 'tickets', 'PROJ-222.json'), JSON.stringify({
+    implementation: { build_passed: true, tests_passed: false, self_review: true }
+  }))
+
+  const cases = [
+    ['Bash', 'git status', 'allow'],
+    ['Bash', 'rm -rf src', 'ask'],
+    ['Bash', "find . -name '*.tmp' -delete", 'ask'],
+    ['Bash', 'ls *.log | xargs rm', 'ask'],
+    ['Bash', 'truncate -s 0 important.db', 'ask'],
+    ['Bash', 'git push --force origin main', 'ask'],
+    ['Bash', 'bash .claude/scripts/push-branch.sh --repo api --branch feature/PROJ-111_Fix --force', 'allow'],
+    ['Bash', 'bash .claude/scripts/push-branch.sh --repo api --branch feature/PROJ-222_Fix', 'ask'],
+    ['PowerShell', 'Get-ChildItem *.log | Remove-Item', 'ask'],
+    ['PowerShell', 'Clear-Content important.log', 'ask']
+  ]
+  let fails = 0
+  for (const [tool, command, expected] of cases) {
+    const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {
+      input: JSON.stringify({ tool_name: tool, tool_input: { command } }),
+      encoding: 'utf8',
+      env: { ...process.env, CLAUDE_PROJECT_DIR: tmp }
+    })
+    let decision = 'defer'
+    try { decision = JSON.parse(r.stdout).hookSpecificOutput.permissionDecision } catch { /* no output = defer */ }
+    if (decision !== expected) {
+      fails++
+      console.log(`FAIL ${tool}: ${command} -> ${decision} (expected ${expected})`)
+    } else if (!quiet) {
+      console.log(`ok   ${tool}: ${command} -> ${decision}`)
+    }
+  }
+  try { fs.rmSync(tmp, { recursive: true, force: true }) } catch { /* temp cleanup best-effort */ }
+  if (fails) {
+    console.log(`WARNING: autoapprove hook selftest FAILED (${fails}/${cases.length}) — the auto-approve control plane is not working as designed; only settings.json rules stand. Fix before trusting any gate.`)
+    process.exit(1)
+  }
+  console.log(`autoapprove hook selftest: OK (${cases.length} checks)`)
+  process.exit(0)
+}
+
+if (process.argv.includes('--selftest')) { selftest() } else { main().catch(() => process.exit(0)) }
