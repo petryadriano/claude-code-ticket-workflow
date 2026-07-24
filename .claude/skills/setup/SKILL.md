@@ -1,5 +1,5 @@
 ---
-description: Provision one or more workspaces from this standards repo. Prompts for a root directory and a workspace count, then runs a self-contained script once per workspace that creates the workspace, junctions the shared skills/scripts, wires CLAUDE.md + settings, and clones + syncs all repos — streaming the full per-repo and per-submodule progress live (exactly like /sync-repos), with a per-repo and per-submodule branch table at the end. Auto-approved (no per-command prompts) and idempotent; never touches a workspace that already has work. Usage: /setup
+description: Provision one or more workspaces from this standards repo. Prompts for a root directory and a workspace count, then creates each workspace (junctioned skills/scripts, CLAUDE.md, settings) and clones + syncs all repos — the first workspace from the Git host with parallel clones inside the script, later workspaces borrowing git objects locally from the first — closing with one row-count-checked branch table per workspace. Auto-approved (no per-command prompts) and idempotent; never touches a workspace that already has work. Usage: /setup
 allowed-tools:
   - Bash
   - Read
@@ -21,18 +21,31 @@ workspace that already contains work** (your other sessions are safe).
   (`check-token.sh`, `ensure-superpowers.sh`, `provision-workspaces.sh`), so the only command you
   ever run is `bash <script>`. The repo's checked-in `.claude/settings.json` pre-approves
   `Bash(bash *)`, so the user is **not** prompted to approve each step.
-- Provisioning runs as an ordinary **foreground Bash command** (one per workspace), so its
-  full output — every clone, sync, and submodule line — **streams live to the terminal exactly
-  like `/sync-repos`**: you see everything as it happens and parse the same stream for the
-  end-of-run table.
+- Provisioning is **structure first, then clones** (Step 2): all workspaces' structure at once
+  (seconds), then a small number of foreground clone calls whose concurrency lives INSIDE
+  `sync-repos.sh` (`--clone-parallel`, submodule `--jobs`). The harness executes foreground Bash
+  calls **sequentially** even when issued in one message (measured 2026-07: ten "parallel" batch
+  calls ran strictly back-to-back — 26 min), so never design for multi-call parallelism.
+  Workspaces after the first borrow git objects locally from the first (`--ref-root`) instead of
+  re-downloading everything. One row-count-checked table per workspace is rendered from the
+  combined output.
 - The scripts are **OS-agnostic**: they detect the platform and use a directory
   *junction* on Windows (Git Bash, no admin) or a *symlink* on macOS/Linux.
+
+**Narration style — the whole run, not just the cloning.** Open your very first message with one
+sentence on what `/setup` is about to do overall (check prerequisites → ask two questions →
+create the workspaces and clone everything). Then, before EVERY step, one or two plain sentences
+on what happens next and why the user should care ("Checking your Git host token first — a bad one
+would only surface later as a wave of cryptic clone failures"); after it, a one-line result ("Token OK ·
+Superpowers installed machine-wide · ffmpeg present"). Plain language only — say "checking that
+your Git host token works", never script names or internal jargon. The user must be able to follow
+the entire run without expanding a single collapsed tool call.
 
 ---
 
 ## Step 0 — Git host credentials (check + validate before anything else)
 
-Cloning every repo per workspace and the MR-related skills both need a Git host token. Handle it here so a bad/missing token fails fast instead of as a dozen cryptic clone errors later.
+Cloning every repo per workspace (the `ALL_REPOS` list) and the MR-related skills both need a Git host token. Handle it here so a bad/missing token fails fast instead of as a wave of cryptic clone errors later.
 
 Run the check — it reads `~/.claude/git-token` locally and prints **only** a status word, so the secret never enters this chat:
 
@@ -98,6 +111,34 @@ Branch on its final stdout line:
 
 ---
 
+## Step 0c — ffmpeg (for reading video-attachment content in understand-ticket)
+
+Tickets with a defect/bug shape often carry screen-recording (`.mp4`) repro attachments.
+`understand-ticket` can extract frames from these with `ffmpeg` and `Read` them as images — real
+visual verification instead of treating every video as an unavoidable gap. This is a **nice-to-have,
+not a hard requirement** — unlike Step 0b, nothing here gates continuing to Step 1. If it's absent,
+`understand-ticket` still runs fine; it just falls back to gap-reporting with a criticality
+evaluation for video content (see its Step 3d).
+
+Run the installer (idempotent — skips if already present):
+
+```bash
+bash "<STD_ROOT>/workspace/.claude/scripts/ensure-ffmpeg.sh"
+```
+
+Branch on its final stdout line:
+
+- **`FFMPEG|present`** or **`FFMPEG|installed|<mgr>`** → ✓ on disk. On Windows via winget, the PATH
+  update needs a **new shell** to take effect — this setup session won't see it immediately, but the
+  workspace session you hand off to next (a fresh `claude` process) will. Nothing more to do.
+- **`FFMPEG|failed|<reason>`** or **`FFMPEG|nomanager`** → not blocking — continue to Step 1
+  regardless. Mention it once in the final summary (Step 3): _"ffmpeg wasn't installed automatically
+  (`<reason>`) — video attachments in tickets will show as gaps until you install it yourself, e.g.
+  (Windows) `winget install --id Gyan.FFmpeg -e --source winget`, (macOS) `brew install ffmpeg`,
+  (Linux) `apt-get install ffmpeg`."_
+
+---
+
 ## Step 1 — Ask the user (wait for answers)
 
 Ask both, offering the defaults, and wait:
@@ -124,49 +165,129 @@ Each gets: linked skills + scripts (junction on Windows, symlink on macOS/Linux)
 settings.json from the template, then every repo cloned + synced.
 ```
 
-(The token was already verified in Step 0 — if you skipped it, do it now: a bad token surfaces as a dozen clone failures otherwise.)
+(The token was already verified in Step 0 — if you skipped it, do it now: a bad token surfaces as a wave of clone failures otherwise.)
 
 ---
 
-## Step 2 — Provision + clone (one foreground run per workspace)
+## Step 2 — Provision structure, then clone (parallelism lives INSIDE the script)
 
-Everything — create dirs, link skills/scripts, write CLAUDE.md, copy settings, record the
-standards-root, then clone + sync **every** repo — is done by one idempotent script,
-`provision-workspaces.sh`. It skips any workspace that already has content.
+**The harness executes foreground Bash calls sequentially — even when issued together in one
+"parallel" message** (measured 2026-07: ten batch calls issued in a single message ran strictly
+back-to-back and setup took 26 min). Never design for multi-call concurrency here; the
+concurrency comes from `sync-repos.sh` flags (`--clone-parallel N`, and submodule fetches always
+run with `--jobs 8`). Keep every call **foreground** (never background one; if a call is ever
+auto-backgrounded, poll and report its output immediately rather than waiting silently) and
+**under the 10-minute tool timeout** — the single Wave-2 call is normally comfortably inside it on
+a small repo set; only if a run ever hits the cap (very slow link, or a repo set that has grown a
+lot) re-run it as two calls (split `--repos` in half) — idempotent, already-cloned repos are
+skipped and half-clones are cleaned up.
 
 Resolve the arguments first:
 - `STD`   = `<STD_ROOT>`
 - `ROOT`  = the confirmed root from Step 1
 - `NAMES` = the space-separated workspace names (e.g. `ws1 ws2 ws3`)
+- `REPOS` = the repo list from the single source of truth: **Read** (the Read tool — never `sed`/`grep`
+  via shell; a shell command touching a `.claude/scripts` path trips the sensitive-file permission
+  prompt) `<STD>/workspace/.claude/scripts/lib-branches.sh` and take the space-separated list from its
+  `ALL_REPOS="…"` line.
 
-Run the script as an ordinary **foreground `Bash` command, once per workspace name** (do not
-background it) so its full output **streams live to the terminal exactly like `/sync-repos`** —
-every `:: cloning …`, `CLONE|`, `OK|`, and `SUB|` line shows as it happens, for free, because
-terminal scrollback costs nothing. Merge stderr into stdout with `2>&1` so the `:: …` progress
-lines stream alongside the `…|` result lines.
+**Your text between calls is the user's ONLY progress display.** Most UIs collapse shell output
+into "Ran N shell commands" — the user never sees the scripts' `::` progress lines, only what YOU
+write. So: announce the plan before Wave 1, number every wave (`Wave k/3`) when you start it, and
+post a one-line digest after every clone call. Never mention a wave you didn't introduce.
 
-For **each** `NAME` in `NAMES`, run (set the Bash tool `timeout` to its max, `600000` ms):
+Open with this plan block — a TEMPLATE: substitute the real workspace names from NAMES and the
+real repo count from `ALL_REPOS`, and scale the ETAs to COUNT (Wave 3 runs once per additional
+workspace, ~1–3 min each — e.g. COUNT=5 → `ws2 … ws5`, several min for the wave; with COUNT=1
+drop the Wave 3 line):
 
-```bash
-bash "<STD>/workspace/.claude/scripts/provision-workspaces.sh" --std "<STD>" --root "<ROOT>" --names "<NAME>" 2>&1
+```
+Provisioning plan (~<total from COUNT> min):
+  Wave 1/3 — structure for <every NAME, comma-separated> (seconds)
+  Wave 2/3 — clone every repo in ALL_REPOS (<repo-count today>) into <first NAME> from the Git host, concurrently
+  Wave 3/3 — clone every repo into <each remaining NAME>, borrowing <first NAME>'s git objects locally
+(Tip: the collapsed "Ran N shell commands" entries hold the live clone log — Ctrl+O toggles the verbose view.)
 ```
 
-One workspace at a time keeps each call's multi-repo clone comfortably inside the Bash tool's
-10-minute ceiling. Cloning is genuinely slow; if a workspace ever exceeds 10 minutes the call
-times out — that is safe, nothing is corrupted. **Recovery for a partially-cloned workspace:** re-running
-`/setup` will *skip* it (the never-clobber guard skips any workspace that already has content) — instead,
-open that workspace and run `/sync-repos` there: its Phase 0 clones every missing repo and syncs the rest.
-The script prints `SETUP_DONE` as its last line on a clean run.
+**Message sequence — follow it LITERALLY.** The TEXT items are as mandatory as the commands
+(skipping one is a broken run, not a shortcut): a `sync-repos.sh` call must NEVER share a message
+with any other tool call, and must NEVER appear without its narration text in front of it.
+Batching calls buys nothing — they execute sequentially regardless — and it deletes the user's
+entire progress display. (Observed failure: a session bundled the Read + Wave 1 + the first-workspace
+clone into one silent message; the user saw nothing for minutes.)
 
-**Keep each call's full output** — its `WS|`, `CLONE|`, `OK|`, `SUB|`, `WARN|`, `ERROR|`, and
-`CONFLICT|` lines are what Step 3 parses to build the branch table. There is no separate log
-file: the foreground tool result already holds the complete stream.
+| # | Message |
+|---|---|
+| 1 | TEXT (the plan block above) + Read `lib-branches.sh` + ONE Wave-1 `provision-workspaces.sh` call carrying ALL names — text streams before the calls run, so this narration costs zero turns |
+| 2 | TEXT: Wave-1 digest (one line) + `Wave 2/3 — cloning every repo into <first NAME> from the Git host, concurrently` → then the single Wave-2 call, ALONE |
+| 3+ | TEXT: digest (`<first NAME> <n>/<n> in <time> — now <NAME> from local objects`) + `Wave 3/3` → that workspace's call, ALONE (one message per extra workspace) |
+| last | TEXT ONLY: the Step 3 summary tables |
+
+This is the minimum turn count that still narrates: every message boundary above is forced by a
+call whose output the next step needs — none exists only for narration.
+
+Keep every TEXT item to 1–2 lines and write it IMMEDIATELY from the previous call's `::` lines —
+no analysis between calls; every measured second of dead air between calls is pure slowdown
+(one observed 31s narration gap cost more than the split it introduced saved). And never
+"optimize" narration away by batching calls: that deletes the progress display (the observed
+silent-run failure) and saves nothing, since calls serialize anyway.
+
+The wave details:
+
+1. **Wave 1 — structure for ALL workspaces, ONE call (seconds).** The script loops over the
+   whole list itself:
+   ```bash
+   bash "<STD>/workspace/.claude/scripts/provision-workspaces.sh" --std "<STD>" --root "<ROOT>" --names "<ALL NAMES, space-separated>" --skip-sync 2>&1
+   ```
+   Digest its `WS|` + `WARN|` lines in ONE line at the top of the next message.
+2. **Wave 2 — FIRST workspace, ONE call, EVERY repo in `REPOS`** (`timeout` 600000). Announce
+   `Wave 2/3 — cloning every repo into <first NAME> from the Git host, concurrently`, then:
+   ```bash
+   bash "<STD>/workspace/.claude/scripts/sync-repos.sh" --root "<ROOT>/<first NAME>" --repos "<ALL REPOS>" --clone-parallel 4 2>&1
+   ```
+   A concurrent pool overlaps the slower, submodule-carrying repo's clone behind the rest instead
+   of paying for it sequentially — every between-call narration turn avoided also saves 10–30s of
+   model latency. Digest the result in ONE line at the top of the next message. **Timeout
+   fallback:** if this call is ever killed at the 10-min cap (very slow link, or a much larger
+   `ALL_REPOS`), re-run as two calls splitting `--repos` roughly in half — both idempotent (present
+   repos are skipped; half-clones are cleaned up by the script).
+3. **Wave 3 — every OTHER workspace, one call each, only AFTER Wave 2 completes** (`timeout`
+   600000 per call; skip this wave entirely when COUNT = 1). Announce `Wave 3/3 — cloning <names>
+   from <first NAME>'s local objects (no re-download)`, run the calls one at a time, and post a
+   one-line digest as each workspace lands:
+   ```bash
+   bash "<STD>/workspace/.claude/scripts/sync-repos.sh" --root "<ROOT>/<NAME>" --repos "<all REPOS>" --clone-parallel 4 --ref-root "<ROOT>/<first NAME>" 2>&1
+   ```
+   `--ref-root` borrows git objects from the first workspace (`--reference-if-able`; the script then
+   repacks and drops the alternates so the workspaces stay fully independent) — near-zero download.
+   A repo that is missing from the first workspace, or whose borrow races with git maintenance
+   there, automatically falls back to a plain network clone, so Wave 3 cannot be corrupted by
+   Wave 2 problems. If a `WARN|<repo>|still borrowing objects …` line ever appears, surface it
+   verbatim in the summary — it means that workspace must not be deleted out from under this one.
+4. **Summary turn — one table per workspace, mechanically complete.** From the accumulated outputs
+   render, per `NAME`, ONE table (`Repo | Status | Branch | Latest commit`, submodules as `↳` rows) and
+   verify **exactly one row per repo in `REPOS` (count them against `ALL_REPOS`)**; each
+   workspace's rows come from its single clone call. Fewer rows = a call's output was dropped — recover it
+   from that call's result (or re-run it; idempotent) before presenting.
+   Never present a partial table as a workspace summary.
+
+If a single call fails or times out, the others are unaffected — re-run just that call (idempotent)
+in the next turn, then complete the tables.
+
+A failed clone (`ERROR|` lines) doesn't stop the sequence — report it per the sync-repos skill's
+error rules, continue with the remaining calls, and list stale/absent repos at the end.
+**Recovery for a partially-provisioned workspace:** re-run the SAME sequence — both scripts are
+idempotent (`--skip-sync` never clobbers; sync-repos skips present repos and clones missing ones).
+
+**Keep every call's output** — the accumulated `WS|`, `CLONE|`, `OK|`, `SUB|`, `WARN|`,
+`ERROR|`, `CONFLICT|` lines are what Step 3 parses to build the branch table.
 
 ---
 
 ## Step 3 — Summary (after the runs complete)
 
-Use the **combined output of the Step 2 calls** (one foreground run per workspace) — you already
+Use the **combined output of the Step 2 calls** (two calls for the first workspace, one per
+additional workspace) — you already
 streamed and captured it, so no log file is involved. Across the runs, each emits a
 `WS|<name>|created|…` or `WS|<name>|skipped|…` header, followed by that workspace's result lines:
 
