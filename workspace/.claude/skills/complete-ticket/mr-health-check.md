@@ -11,10 +11,10 @@ automatically — no user confirmation needed before starting.
 
 > **Coverage & gaps:** every MR lookup below that fails (not found, conflicts, unfetchable notes) must be surfaced explicitly with a route to the fix (`/resolve-conflicts`, `/address-review`, or ask the user) — never report a clean health check when a lookup actually failed. Preserve that property when editing this file.
 
-**Fallback if `plan.repos` or `plan.branch` are missing from the state file** (e.g. ticket was pushed without the full skill lifecycle): run `detect-wip.sh` and infer branch + repos from currently checked-out branches. If still not found, search for the ticket's MRs (works even when nothing is checked out locally) — connector first: the Git host's MCP search tool with `query: "<ticket>"`, `scope: merge_requests`. Only if that returns nothing usable, fall back to the REST group endpoint with the token in `$HOME/.claude/git-token`:
+**Fallback if `plan.repos` or `plan.branch` are missing from the state file** (e.g. ticket was pushed without the full skill lifecycle): run `detect-wip.sh` and infer branch + repos from currently checked-out branches. If still not found, search for the ticket's MRs (works even when nothing is checked out locally) — connector first: the Git host's MCP search tool with `search: "<ticket>"`, `scope: merge_requests`. Add a group/project id param to narrow, if your environment's server needs one. Only if that returns nothing usable, fall back to the REST group endpoint with the token in `$HOME/.claude/git-token`:
 ```bash
-GIT_TOKEN="$(cat "$HOME/.claude/git-token")"
-curl -sf "https://<git-host>/api/v4/groups/<group-path>/merge_requests?state=opened&search=<ticket>&per_page=50" \
+GIT_TOKEN="$(tr -d '\r\n' < "$HOME/.claude/git-token")"
+curl -sf "https://<git-host>/api/v4/groups/<group-path>/merge_requests?state=all&search=<ticket>&per_page=50" \
   -H "PRIVATE-TOKEN: $GIT_TOKEN"
 ```
 Each result gives `project_id`, `iid`, `source_branch`, `target_branch`, `has_conflicts`, `web_url` — map `project_id`/path to the local repo. Only if that returns nothing, ask the user which repos have open MRs before continuing.
@@ -33,10 +33,10 @@ done
 Then call the Git host's MCP search tool for **all repos simultaneously** (one call per repo, all in the same tool-call batch):
 ```
 <git-host MCP search tool>
-  query: "<plan.branch>"
+  search: "<plan.branch>"
   scope: merge_requests
 ```
-> **Param/server names vary by environment.** One Git host MCP search tool takes `query`; an alternate takes `search` + `project_id` (calling that one with `query` fails: `query is invalid, search is missing`). Use whichever Git host MCP server this session actually exposes, with its own param name.
+> **Required params are `scope` + `search` — there is no `query` param** (calling with `query` fails: `query is invalid, search is missing`). Add a group/project id to narrow if your server needs one; `state` is its own param, not a search-string filter. Param/server names can still vary by environment — use whichever Git host MCP server this session actually exposes, with its own param name.
 
 Collect every result where `source_branch == plan.branch`. Record per repo: `iid`, `state` (opened/merged/closed), `has_conflicts`, `web_url`, `project_path`.
 
@@ -49,9 +49,10 @@ If search returns nothing for a repo: note it as "MR not found" — the branch m
 For each remaining repo whose MR is still `opened`, fetch notes **in parallel** (all in the same tool-call batch):
 ```
 <git-host MCP notes tool>
-  project_path: <project_path>
-  iid: <mr_iid>
+  project_id: <project_path>   # URL-encoded project path or numeric project id
+  merge_request_iid: <mr_iid>
 ```
+(A work-item-notes tool is the wrong one here — it is for work items and takes a work-item id, not an MR iid.)
 
 Count notes where `resolvable == true` AND `resolved == false`. This is the **unresolved comment count**.
 
