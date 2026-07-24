@@ -1,10 +1,12 @@
 # Manual test-guide levels
 
-Reference for **implement-ticket Step 8b (Author the guide)**. This applies **only** to scenarios the
-user **explicitly chose to leave MANUAL** in Step 8a — MANUAL is never a default or a fallback. Every
-other scenario is automated (Playwright, or your existing UI test suite for grid UI); a hard setup is
-a reason to ask the user for the data/flow and build the spec *with* them, **not** to write a manual
-item. If the user exempted nothing, there is no manual guide — skip 8b/8c. This file defines how to
+Reference for **implement-ticket Step 6 (MANUAL guide)**. This applies **only** to scenarios the
+user **explicitly chose to leave MANUAL** at the Step 6 verification plan — MANUAL is never the default
+(the only exceptions: the user's explicit choice, or the `E2E|noscaffold` / `E2E|failed` harness
+fallbacks in Step 6's harness branch). Every other scenario is automated (Playwright, or your existing
+UI test suite for heavy grid UI); a hard setup is a reason to ask the user for the data/flow and build
+the spec *with* them, **not** to write a manual item. If the user exempted nothing, there is no manual
+guide — the Step 6 plan carries no MANUAL rows and this file does not apply. This file defines how to
 write the guide for whatever the user *did* explicitly exempt.
 
 ## Rules at every level
@@ -39,5 +41,3 @@ Standard, plus:
 - **Full** when those scenarios span multiple repos, ship a DB script, depend on flags, or exercise a flow the user hasn't tested recently.
 - **Standard** for a single-repo change in a service the user must still start.
 - **Basic** when the user demonstrably knows the flow.
-
-If **every** scenario is AUTO, there is no manual guide — skip 8b/8c entirely and go straight to Step 8.5.
